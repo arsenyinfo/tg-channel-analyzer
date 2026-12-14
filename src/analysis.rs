@@ -9,13 +9,15 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::time::sleep;
 
-use crate::backend_config::{BackendConfig, BackendRateLimiter, BackendType};
-use crate::cache::{AnalysisResult, CacheManager};
+use crate::backend_config::{Backend, API_INTERVAL, WEB_INTERVAL};
+use crate::cache::CacheManager;
 use crate::llm::{calculate_delay, MAX_RETRIES};
 use crate::rate_limiters::telegram::TelegramRateLimiter;
 use crate::session_manager::SessionManager;
 use crate::web_scraper::TelegramWebScraper;
 use deadpool_postgres::Pool;
+use std::time::Duration;
+use tokio::time::timeout;
 
 #[derive(Serialize, Deserialize, Debug, Hash)]
 pub struct MessageDict {
@@ -33,17 +35,27 @@ pub struct AnalysisData {
     pub cache_key: String,
 }
 
+impl MessageDict {
+    pub fn has_text(&self) -> bool {
+        self.message
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    }
+}
+
 pub struct AnalysisEngine {
+    pub cache: CacheManager,
+    web: Backend<TelegramWebScraper>,
+    api: Backend<TelegramApi>,
+}
+
+struct TelegramApi {
     client: Option<Client>,
     api_id: i32,
     api_hash: String,
-    pub cache: CacheManager,
     resolved_channels: LruCache<String, Arc<Chat>>,
     rate_limiter: TelegramRateLimiter,
     session_files: Vec<String>,
-    web_scraper: TelegramWebScraper,
-    backend_config: BackendConfig,
-    backend_rate_limiter: BackendRateLimiter,
 }
 
 impl AnalysisEngine {
@@ -77,22 +89,77 @@ impl AnalysisEngine {
         let web_scraper = TelegramWebScraper::new()
             .map_err(|e| format!("Failed to initialize web scraper: {}", e))?;
 
-        Ok(Self {
+        let api = TelegramApi {
             client: None,
             api_id,
             api_hash,
-            cache,
             // bounded cache of resolved channels; arbitrary user-supplied usernames would
             // otherwise grow this map unbounded for the process lifetime
             resolved_channels: LruCache::new(NonZeroUsize::new(1024).unwrap()),
             rate_limiter: TelegramRateLimiter::new(),
             session_files,
-            web_scraper,
-            backend_config: BackendConfig::default(),
-            backend_rate_limiter: BackendRateLimiter::new(),
+        };
+        Ok(Self {
+            cache,
+            api: Backend::new(api, API_INTERVAL),
+            web: Backend::new(web_scraper, WEB_INTERVAL),
         })
     }
 
+    // Called by the custom_prompt binary through the library.
+    #[allow(dead_code)]
+    pub async fn validate_channel(
+        &self,
+        channel: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        self.api
+            .acquire()
+            .await
+            .client()
+            .validate_channel(channel)
+            .await
+    }
+
+    pub async fn prepare_analysis_data(
+        &self,
+        channel: &str,
+    ) -> Result<AnalysisData, Box<dyn std::error::Error + Send + Sync>> {
+        let messages = if let Some(cached) = self.cache.load_channel_messages(channel).await {
+            cached
+        } else {
+            let mut messages = tokio::select! {
+                biased;
+                mut web = self.web.acquire() => {
+                    let url = format!("https://t.me/{}", channel.trim_start_matches('@'));
+                    timeout(Duration::from_secs(90), web.client().scrape_channel_messages(&url, 10)).await??
+                }
+                mut api = self.api.acquire() => {
+                    let api = api.client();
+                    timeout(Duration::from_secs(90), async {
+                        if !api.validate_channel(channel).await? {
+                            return Err("Channel not found or not accessible".into());
+                        }
+                        api.get_all_messages_api(channel).await
+                    }).await??
+                }
+            };
+            messages.retain(MessageDict::has_text);
+            if !messages.is_empty() {
+                if let Err(e) = self.cache.save_channel_messages(channel, &messages).await {
+                    error!("Failed to cache messages for {channel}: {e}");
+                }
+            }
+            messages
+        };
+        let cache_key = self.cache.get_analysis_cache_key(&messages);
+        Ok(AnalysisData {
+            messages,
+            cache_key,
+        })
+    }
+}
+
+impl TelegramApi {
     fn get_random_session(&self) -> &String {
         let mut rng = rand::thread_rng();
         let index = rng.gen_range(0..self.session_files.len());
@@ -274,204 +341,6 @@ impl AnalysisEngine {
         unreachable!()
     }
 
-    pub fn calculate_backend_wait_time(&self) -> Option<std::time::Duration> {
-        let web_time = self
-            .backend_rate_limiter
-            .time_until_available(BackendType::WebScraping);
-        let api_time = self
-            .backend_rate_limiter
-            .time_until_available(BackendType::Api);
-
-        match (web_time, api_time) {
-            (None, _) | (_, None) => None,
-            (Some(web), Some(api)) => Some(web.min(api)),
-        }
-    }
-
-    pub async fn prepare_analysis_data(
-        &mut self,
-        channel_username: &str,
-    ) -> Result<AnalysisData, Box<dyn std::error::Error + Send + Sync>> {
-        info!("Starting analysis for channel: {}", channel_username);
-
-        let messages = match self.cache.load_channel_messages(channel_username).await {
-            Some(cached_messages) => {
-                info!(
-                    "Using cached messages for channel: {} ({} messages)",
-                    channel_username,
-                    cached_messages.len()
-                );
-                cached_messages
-            }
-            None => {
-                info!("Fetching fresh messages from channel: {}", channel_username);
-                self.ensure_client().await.map_err(|e| {
-                    error!(
-                        "Failed to ensure client for channel {}: {}",
-                        channel_username, e
-                    );
-                    e
-                })?;
-                let (messages, _hit_rate_limits) = self
-                    .get_all_messages_with_rate_limit_info(channel_username)
-                    .await
-                    .map_err(|e| {
-                        error!(
-                            "Failed to fetch messages from channel {}: {}",
-                            channel_username, e
-                        );
-                        e
-                    })?;
-                info!(
-                    "Fetched {} messages from channel: {}",
-                    messages.len(),
-                    channel_username
-                );
-                if let Err(e) = self
-                    .cache
-                    .save_channel_messages(channel_username, &messages)
-                    .await
-                {
-                    error!(
-                        "Failed to cache messages for channel {}: {}",
-                        channel_username, e
-                    );
-                }
-                messages
-            }
-        };
-
-        let cache_key = self.cache.get_analysis_cache_key(&messages);
-        Ok(AnalysisData {
-            messages,
-            cache_key,
-        })
-    }
-
-    pub async fn finish_analysis(
-        &mut self,
-        cache_key: &str,
-        result: AnalysisResult,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // cache the full analysis result; a failure here is non-fatal (the analysis still
-        // succeeds) but must be visible, since it silently forces a costly LLM re-run next time
-        if let Err(e) = self.cache.save_llm_result(cache_key, &result).await {
-            error!("Failed to cache LLM result: {}", e);
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn wait_for_backend_if_needed(&mut self, backend: BackendType) {
-        if let Some(wait_time) = self.backend_rate_limiter.time_until_available(backend) {
-            info!(
-                "Waiting {}s for {} backend",
-                wait_time.as_secs(),
-                backend.name()
-            );
-            self.backend_rate_limiter.wait_for_backend(backend).await;
-        }
-    }
-
-    async fn get_all_messages_with_rate_limit_info(
-        &mut self,
-        channel_username: &str,
-    ) -> Result<(Vec<MessageDict>, bool), Box<dyn std::error::Error + Send + Sync>> {
-        info!("Getting messages from {}", channel_username);
-
-        let mut backend = self
-            .backend_rate_limiter
-            .select_available_backend(&self.backend_config.enabled_backends)
-            .unwrap_or(BackendType::WebScraping);
-
-        let web_time = self
-            .backend_rate_limiter
-            .time_until_available(BackendType::WebScraping);
-        let api_time = self
-            .backend_rate_limiter
-            .time_until_available(BackendType::Api);
-        let hit_rate_limits = web_time.is_some() && api_time.is_some();
-
-        if !self.backend_rate_limiter.is_available(backend) {
-            // none available: switch to the backend that frees up soonest, and wait for THAT
-            // same backend we will actually request against (previously it waited on one
-            // backend but then used another, silently violating the rate limit)
-            backend = match (web_time, api_time) {
-                (None, _) => BackendType::WebScraping,
-                (_, None) => BackendType::Api,
-                (Some(web), Some(api)) => {
-                    if web <= api {
-                        BackendType::WebScraping
-                    } else {
-                        BackendType::Api
-                    }
-                }
-            };
-
-            self.wait_for_backend_if_needed(backend).await;
-        }
-
-        let messages = match backend {
-            BackendType::WebScraping => {
-                info!("Using web scraping backend for {}", channel_username);
-                let channel_url =
-                    format!("https://t.me/{}", channel_username.trim_start_matches('@'));
-                let messages = self
-                    .web_scraper
-                    .scrape_channel_messages(&channel_url, 10)
-                    .await
-                    .map_err(|e| {
-                        error!(
-                            "Web scraping failed for channel {}: {}",
-                            channel_username, e
-                        );
-                        Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-                    })?;
-                self.backend_rate_limiter
-                    .record_backend_call(BackendType::WebScraping);
-                messages
-            }
-            BackendType::Api => {
-                info!("Using API backend for {}", channel_username);
-
-                // validate channel when using API backend
-                match self.validate_channel(channel_username).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        error!(
-                            "Channel validation failed for {}: channel not found or not accessible",
-                            channel_username
-                        );
-                        return Err("Channel not found or not accessible".into());
-                    }
-                    Err(e) => {
-                        error!("Channel validation error for {}: {}", channel_username, e);
-                        return Err(e);
-                    }
-                }
-
-                self.ensure_client().await.map_err(|e| {
-                    error!("Failed to ensure client for API backend: {}", e);
-                    e
-                })?;
-                let messages = self
-                    .get_all_messages_api(channel_username)
-                    .await
-                    .map_err(|e| {
-                        error!(
-                            "Failed to get messages via API for channel {}: {}",
-                            channel_username, e
-                        );
-                        e
-                    })?;
-                self.backend_rate_limiter
-                    .record_backend_call(BackendType::Api);
-                messages
-            }
-        };
-
-        Ok((messages, hit_rate_limits))
-    }
-
     async fn get_all_messages_api(
         &mut self,
         channel_username: &str,
@@ -541,12 +410,17 @@ impl AnalysisEngine {
                 let mut current_skipped = 0;
 
                 match async {
-                    while let Some(message) = message_iter.next().await? {
+                    // Bound scanned posts, not just accepted ones: a channel may have
+                    // years of only forwards or short captions.
+                    for _ in 0..500 {
+                        let Some(message) = message_iter.next().await? else {
+                            break;
+                        };
                         if message.forward_header().is_some() {
                             current_skipped += 1;
                             continue;
                         }
-                        if message.text().len() < 32 {
+                        if message.text().trim().len() < 32 {
                             current_skipped += 1;
                             continue;
                         }

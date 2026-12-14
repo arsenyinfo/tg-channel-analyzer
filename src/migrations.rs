@@ -114,7 +114,7 @@ impl MigrationManager {
     }
 
     fn latest_version() -> i32 {
-        11 // increment this when adding new migrations
+        12 // increment this when adding new migrations
     }
 
     async fn run_pending_migrations(
@@ -461,6 +461,13 @@ impl MigrationManager {
                         .batch_execute(include_str!("wrapped/schema.sql"))
                         .await?
                 }
+                12 => transaction.batch_execute("
+                    ALTER TABLE wrapped_cards
+                        ADD COLUMN free_slot SMALLINT NOT NULL DEFAULT 0 CHECK(free_slot BETWEEN 0 AND 4),
+                        ADD COLUMN sent_slots SMALLINT[] NOT NULL DEFAULT '{}';
+                    ALTER TABLE wrapped_entries ADD COLUMN slot SMALLINT CHECK(slot BETWEEN 0 AND 4);
+                    CREATE INDEX wrapped_paid_user ON wrapped_cards(user_id,run_id) WHERE unlocked_at IS NOT NULL;
+                ").await?,
                 _ => {}
             }
             transaction

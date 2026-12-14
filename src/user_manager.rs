@@ -269,13 +269,20 @@ impl UserManager {
             telegram_user_id, user.analysis_credits
         );
 
-        if let Some((token, premium)) = wrapped {
+        if let Some((payload, premium)) = wrapped {
+            let (slot, token) = match payload.split_once('_') {
+                Some((slot, token)) => (slot.parse::<i16>().ok(), token),
+                None => (None, payload),
+            };
             transaction
                 .execute(
-                    "INSERT INTO wrapped_entries(user_id,token,premium)
-                SELECT $1,token,$3 FROM wrapped_cards WHERE token=$2 AND user_id<>$1
-                AND CASE WHEN $3 THEN premium_sent_at ELSE delivered_at END IS NOT NULL",
-                    &[&user.id, &token, &premium],
+                    "INSERT INTO wrapped_entries(user_id,token,premium,slot)
+                SELECT $1,token,$3,$4 FROM wrapped_cards c JOIN wrapped_runs r ON r.id=c.run_id
+                WHERE token=$2 AND user_id<>$1 AND (
+                    ($4::smallint IS NULL AND r.experiment='wrapped-2026-v1'
+                      AND CASE WHEN $3 THEN premium_sent_at ELSE delivered_at END IS NOT NULL)
+                    OR ($4=ANY(sent_slots) AND $3=($4<>free_slot)))",
+                    &[&user.id, &token, &premium, &slot],
                 )
                 .await?;
         }

@@ -16,7 +16,6 @@ use teloxide::{ApiError, RequestError};
 use tokio::sync::Mutex;
 
 use crate::analysis::AnalysisEngine;
-use crate::analysis::MessageDict;
 use crate::cache::{AnalysisResult, CacheManager};
 use crate::handlers::{
     payment_handler::{BULK_PACKAGE_AMOUNT, BULK_PACKAGE_PRICE, SINGLE_PACKAGE_PRICE},
@@ -61,7 +60,7 @@ pub enum Command {
 
 pub struct TelegramBot {
     bot: Arc<Bot>,
-    analysis_engine: Arc<Mutex<AnalysisEngine>>,
+    analysis_engine: Arc<AnalysisEngine>,
     user_manager: Arc<UserManager>,
     payment_handler: PaymentHandler,
     channel_locks: ChannelLocks,
@@ -70,7 +69,7 @@ pub struct TelegramBot {
 #[derive(Clone)]
 pub struct BotContext {
     pub bot: Arc<Bot>,
-    pub analysis_engine: Arc<Mutex<AnalysisEngine>>,
+    pub analysis_engine: Arc<AnalysisEngine>,
     pub user_manager: Arc<UserManager>,
     pub payment_handler: PaymentHandler,
     pub channel_locks: ChannelLocks,
@@ -677,7 +676,7 @@ impl TelegramBot {
     pub async fn new(
         bot_token: &str,
         user_manager: Arc<UserManager>,
-        analysis_engine: Arc<Mutex<AnalysisEngine>>,
+        analysis_engine: Arc<AnalysisEngine>,
         channel_locks: ChannelLocks,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let bot = Arc::new(Bot::new(bot_token));
@@ -841,14 +840,14 @@ impl TelegramBot {
                     keys.inline_keyboard
                         .insert(0, vec![crate::wrapped::button(&channel_name, lang)]);
                     let label = if lang == Lang::Ru {
-                        "Первая карточка итогов бесплатна. Обычный анализ — 1 кредит.\nКредитов"
+                        "Кредитов"
                     } else {
-                        "First Wrapped card free. Regular analyses cost 1 credit each.\nCredits"
+                        "Credits"
                     };
                     ctx.bot
                         .send_message(
                             msg.chat.id,
-                            format!("{channel_name}\n{label}: {}", user.analysis_credits),
+                            format!("{channel_name} · {label}: {}", user.analysis_credits),
                         )
                         .reply_markup(keys)
                         .await?;
@@ -903,48 +902,6 @@ impl TelegramBot {
         Ok(())
     }
 
-    async fn check_fast_path_cache(
-        cache: &CacheManager,
-        channel_name: &str,
-        analysis_type: &str,
-    ) -> Option<(AnalysisResult, Vec<MessageDict>)> {
-        let messages = match cache.load_channel_messages(channel_name).await {
-            Some(msgs) if !msgs.is_empty() => msgs,
-            _ => return None,
-        };
-
-        let cache_key = cache.get_analysis_cache_key(&messages);
-
-        let cached_result = match cache.load_llm_result(&cache_key).await {
-            Some(result) => result,
-            None => return None,
-        };
-
-        let analysis_content = match analysis_type {
-            "professional" => &cached_result.professional,
-            "personal" => &cached_result.personal,
-            "roast" => &cached_result.roast,
-            _ => return None,
-        };
-
-        match analysis_content {
-            Some(content) if !content.is_empty() => {
-                info!(
-                    "Fast path hit: using cached {} analysis for channel {}",
-                    analysis_type, channel_name
-                );
-                Some((cached_result, messages))
-            }
-            _ => {
-                info!(
-                    "Fast path miss: {} analysis not found in cache for channel {}",
-                    analysis_type, channel_name
-                );
-                None
-            }
-        }
-    }
-
     // This is the task boundary used by both callbacks and startup recovery; keeping the
     // dependencies explicit makes ownership across the spawned task clear.
     #[allow(clippy::too_many_arguments)]
@@ -953,7 +910,7 @@ impl TelegramBot {
         user_chat_id: ChatId,
         channel_name: String,
         analysis_type: String,
-        analysis_engine: Arc<Mutex<AnalysisEngine>>,
+        analysis_engine: Arc<AnalysisEngine>,
         user_manager: Arc<UserManager>,
         user_id: i32,
         analysis_id: i32,
@@ -965,58 +922,26 @@ impl TelegramBot {
             analysis_type, channel_name
         );
 
-        // Give immediate feedback before touching the global analysis-engine mutex. Preparing
-        // another channel may hold that mutex across network I/O, and previously this message
-        // was delayed long enough for users to tap several analysis buttons.
         bot.send_message(user_chat_id, lang.analysis_in_progress(&analysis_type))
             .await?;
 
-        let cache = {
-            let engine = analysis_engine.lock().await;
-            engine.cache.clone()
+        let channel_lock = {
+            let mut locks = channel_locks.lock().await;
+            // sweep out idle locks (strong_count == 1 means only the map holds it) so this
+            // map does not grow unbounded with one entry per channel ever analyzed
+            if locks.len() > 256 {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            locks
+                .entry(channel_name.to_ascii_lowercase())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
         };
 
-        if let Some((cached_result, cached_messages)) =
-            Self::check_fast_path_cache(&cache, &channel_name, &analysis_type).await
-        {
-            let cache_key = cache.get_analysis_cache_key(&cached_messages);
-            let remaining_credits = user_manager
-                .atomic_complete_analysis(analysis_id, user_id, "cache", Some(&cache_key))
-                .await?;
-
-            Self::deliver_or_refund(
-                bot,
-                &user_manager,
-                user_chat_id,
-                &channel_name,
-                &analysis_type,
-                cached_result,
-                user_id,
-                analysis_id,
-                remaining_credits,
-                lang,
-            )
-            .await?;
-
-            return Ok(());
-        }
-
-        let wait_needed = {
-            let engine = analysis_engine.lock().await;
-            engine.calculate_backend_wait_time()
-        };
-
-        if let Some(wait_duration) = wait_needed {
-            info!(
-                "Rate limit would block, waiting {}s before acquiring engine lock",
-                wait_duration.as_secs()
-            );
-            tokio::time::sleep(wait_duration).await;
-        }
+        let channel_guard = channel_lock.lock().await;
 
         let analysis_data = {
-            let mut engine = analysis_engine.lock().await;
-            match engine.prepare_analysis_data(&channel_name).await {
+            match analysis_engine.prepare_analysis_data(&channel_name).await {
                 Ok(data) => data,
                 Err(e) => {
                     error!(
@@ -1038,25 +963,11 @@ impl TelegramBot {
             return Err("No messages found in channel".into());
         }
 
-        let channel_lock = {
-            let mut locks = channel_locks.lock().await;
-            // sweep out idle locks (strong_count == 1 means only the map holds it) so this
-            // map does not grow unbounded with one entry per channel ever analyzed
-            if locks.len() > 256 {
-                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            }
-            locks
-                .entry(channel_name.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-
-        let _channel_guard = channel_lock.lock().await;
-
-        let cached_result = {
-            let engine = analysis_engine.lock().await;
-            engine.cache.load_llm_result(&analysis_data.cache_key).await
-        };
+        let cache = &analysis_engine.cache;
+        let cached_result = cache
+            .load_llm_result(&analysis_data.cache_key)
+            .await
+            .filter(|result| result.has_section(&analysis_type));
 
         let (result, result_source) = if let Some(cached_result) = cached_result {
             info!("Using cached LLM result for channel {}", channel_name);
@@ -1104,21 +1015,20 @@ impl TelegramBot {
                 };
             result.messages_count = analysis_data.messages.len();
 
-            {
-                let mut engine = analysis_engine.lock().await;
-                if let Err(e) = engine
-                    .finish_analysis(&analysis_data.cache_key, result.clone())
-                    .await
-                {
-                    error!(
-                        "Failed to cache analysis result for channel {}: {}",
-                        channel_name, e
-                    );
-                }
+            if !result.has_section(&analysis_type) {
+                bot.send_message(user_chat_id, lang.error_no_analysis_content(&analysis_type))
+                    .await?;
+                return Err("Missing requested analysis section".into());
             }
-
+            if let Err(e) = cache
+                .save_llm_result(&analysis_data.cache_key, &result)
+                .await
+            {
+                error!("Failed to cache analysis result for channel {channel_name}: {e}");
+            }
             (result, "generated")
         };
+        drop(channel_guard);
 
         // consume credit + mark completed atomically; delivery (and refund-on-failure) follows
         let remaining_credits = match user_manager
@@ -1252,7 +1162,7 @@ impl TelegramBot {
         };
 
         match analysis_content {
-            Some(content) if !content.is_empty() => {
+            Some(content) if !content.trim().is_empty() => {
                 // convert LLM markdown content to HTML first
                 let html_content = MessageFormatter::markdown_to_html_safe(&content);
 
@@ -1278,6 +1188,9 @@ impl TelegramBot {
                     available_content_length,
                 );
 
+                if content_chunks.iter().all(|chunk| chunk.trim().is_empty()) {
+                    return Err("No deliverable analysis content".into());
+                }
                 for (i, chunk) in content_chunks.iter().enumerate() {
                     let lead = if i == 0 { quote_header.as_str() } else { "" };
                     let mut full_message = format!("{header}{analysis_header}{lead}{chunk}");
@@ -1320,6 +1233,7 @@ impl TelegramBot {
                 );
                 bot.send_message(user_chat_id, lang.error_no_analysis_content(analysis_type))
                     .await?;
+                return Err("No deliverable analysis section".into());
             }
         }
 

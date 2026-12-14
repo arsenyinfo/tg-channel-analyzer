@@ -79,7 +79,11 @@ impl CacheManager {
             Ok(Some(row)) => {
                 let messages_json: serde_json::Value = row.get(0);
                 match serde_json::from_value::<Vec<MessageDict>>(messages_json) {
-                    Ok(msg_vec) => {
+                    Ok(mut msg_vec) => {
+                        msg_vec.retain(MessageDict::has_text);
+                        if msg_vec.is_empty() {
+                            return None;
+                        }
                         info!(
                             "Loaded {} messages from cache for channel {}",
                             msg_vec.len(),
@@ -115,6 +119,9 @@ impl CacheManager {
         channel_name: &str,
         messages: &[MessageDict],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !messages.iter().any(MessageDict::has_text) {
+            return Ok(());
+        }
         let client = self.pool.get().await?;
         let messages_json = serde_json::to_value(messages)?;
 
@@ -213,7 +220,8 @@ impl CacheManager {
         let result_json = serde_json::to_value(result)?;
 
         client.execute(
-            "INSERT INTO llm_results (cache_key, analysis_result) VALUES ($1, $2) ON CONFLICT (cache_key) DO NOTHING",
+            "INSERT INTO llm_results (cache_key, analysis_result) VALUES ($1, $2)
+             ON CONFLICT (cache_key) DO UPDATE SET analysis_result=EXCLUDED.analysis_result, created_at=NOW()",
             &[&cache_key, &result_json]
         ).await?;
 
@@ -230,6 +238,18 @@ pub struct AnalysisResult {
     #[serde(default)]
     pub quotes: AnalysisQuotes,
     pub messages_count: usize,
+}
+
+impl AnalysisResult {
+    pub fn has_section(&self, kind: &str) -> bool {
+        let section = match kind {
+            "professional" => &self.professional,
+            "personal" => &self.personal,
+            "roast" => &self.roast,
+            _ => return false,
+        };
+        section.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

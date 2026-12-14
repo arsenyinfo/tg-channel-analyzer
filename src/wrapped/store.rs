@@ -11,24 +11,43 @@ pub(super) struct Card {
     pub channel: String,
     pub lang: Lang,
     pub report: Report,
+    pub free_slot: usize,
     pub open: bool,
 }
 
+const ACCESS: &str = "SELECT r.channel,r.lang,r.report,EXISTS(
+    SELECT FROM wrapped_cards paid JOIN wrapped_runs prior ON prior.id=paid.run_id
+    WHERE paid.user_id=c.user_id AND paid.unlocked_at IS NOT NULL
+    AND prior.channel=r.channel AND prior.lang=r.lang
+    AND prior.experiment IN ('wrapped-2026-v1','wrapped-2026-v2')
+), c.free_slot FROM wrapped_cards c JOIN wrapped_runs r ON r.id=c.run_id
+WHERE c.token=$1 AND c.user_id=$2";
+
 pub(super) async fn card(pool: &Pool, uid: i32, token: &str) -> Result<Card> {
-    let row = pool
-        .get()
-        .await?
-        .query_one(
-            "SELECT channel,lang,report,unlocked_at IS NOT NULL FROM wrapped_cards c
-        JOIN wrapped_runs r ON r.id=c.run_id WHERE token=$1 AND c.user_id=$2",
-            &[&token, &uid],
-        )
-        .await?;
+    let row = pool.get().await?.query_one(ACCESS, &[&token, &uid]).await?;
+    let lang = Lang::from_code(Some(row.get(1)));
+    let mut report: Report = serde_json::from_value(row.get(2))?;
+    if report.awards.len() == 4 && !report.free.is_empty() {
+        report.awards.insert(
+            0,
+            generate::Award {
+                category: "legacy".into(),
+                title: super::tr(lang, "Год в одной фразе", "Your year in one line").into(),
+                body: std::mem::take(&mut report.free),
+                receipt: report.receipt.take(),
+                ids: vec![],
+            },
+        );
+    }
+    if report.awards.len() != 5 {
+        return Err("invalid cached Wrapped".into());
+    }
     Ok(Card {
         token: token.into(),
         channel: row.get(0),
-        lang: Lang::from_code(Some(row.get(1))),
-        report: serde_json::from_value(row.get(2))?,
+        lang,
+        report,
+        free_slot: row.get::<_, i16>(4) as usize,
         open: row.get(3),
     })
 }
@@ -55,7 +74,7 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
         .parse::<f64>()?;
     let used: f64 = tx
         .query_one(
-            "SELECT COALESCE(sum(reserved_usd),0) FROM wrapped_runs WHERE experiment=$1",
+            "SELECT COALESCE(sum(reserved_usd),0) FROM wrapped_runs WHERE experiment IN ($1,'wrapped-2026-v1')",
             &[&EXP],
         )
         .await?
@@ -122,14 +141,16 @@ pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> R
             id
         }
     };
+    let slot = (u16::from_be_bytes(generate::seed(&format!("{uid}:{channel}"))[..2].try_into()?)
+        % 5) as i16;
     let token = format!("{:032x}", rand::random::<u128>());
     let token: String = pool
         .get()
         .await?
         .query_one(
-            "INSERT INTO wrapped_cards(token,run_id,user_id) VALUES($1,$2,$3)
+            "INSERT INTO wrapped_cards(token,run_id,user_id,free_slot) VALUES($1,$2,$3,$4)
         ON CONFLICT(run_id,user_id) DO UPDATE SET run_id=excluded.run_id RETURNING token",
-            &[&token, &run, &uid],
+            &[&token, &run, &uid, &slot],
         )
         .await?
         .get(0);
@@ -141,7 +162,10 @@ pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> R
 pub async fn unlock(pool: &Pool, uid: i32, token: &str, charge: Option<&str>) -> Result<bool> {
     let mut db = pool.get().await?;
     let tx = db.transaction().await?;
-    let open:bool=tx.query_one("SELECT unlocked_at IS NOT NULL FROM wrapped_cards WHERE token=$1 AND user_id=$2 FOR UPDATE",&[&token,&uid]).await?.get(0);
+    // Serialize purchases even when the same user has both old and new invoices.
+    tx.query_one("SELECT id FROM users WHERE id=$1 FOR UPDATE", &[&uid])
+        .await?;
+    let open: bool = tx.query_one(ACCESS, &[&token, &uid]).await?.get(3);
     let method = if let Some(charge) = charge {
         let payload = format!("wrap:{token}");
         let new=tx.execute("INSERT INTO payments(telegram_payment_charge_id,user_id,credits,stars_amount,invoice_payload)

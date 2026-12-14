@@ -9,6 +9,7 @@ pub mod mock_bot;
 pub mod referral_tests;
 pub mod test_utils;
 
+mod analysis_cache_tests;
 mod analysis_idempotency_tests;
 mod campaign_tests;
 mod payment_handler_tests;

@@ -1,5 +1,6 @@
 mod generate;
 mod posts;
+mod receipt;
 mod render;
 mod store;
 pub use store::unlock;
@@ -15,7 +16,7 @@ use teloxide::{
     prelude::*,
     types::{
         InlineKeyboardButton as Button, InlineKeyboardMarkup as Keys, InputFile, LabeledPrice,
-        PreCheckoutQuery,
+        ParseMode, PreCheckoutQuery,
     },
 };
 
@@ -67,7 +68,7 @@ pub(crate) async fn welcome(
     let text = if registration.is_err() {
         lang.error_processing_request()
     } else if providers_configured() {
-        tr(lang,"🎁 Каким был твой 2026-й? Пришли ссылку на публичный канал и выбери «Итоги 2026». Первая карточка бесплатно, продолжение — 1 кредит или 100 ⭐.","🎁 What did your posts say about 2026? Send a public channel link and tap 2026 Wrapped. First card free, full edition for 1 credit or 100 ⭐.")
+        tr(lang,"🎁 Каким был твой 2026-й? Пришли ссылку на публичный канал и выбери «Итоги 2026». Одна карточка бесплатно, ещё четыре — 1 кредит или 100 ⭐.","🎁 What did your posts say about 2026? Send a public channel link and tap 2026 Wrapped. One card free, four more for 1 credit or 100 ⭐.")
     } else {
         tr(
             lang,
@@ -79,74 +80,92 @@ pub(crate) async fn welcome(
     Ok(())
 }
 
-async fn send_card(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, premium: bool) -> Result<()> {
+async fn send_one(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, slot: usize) -> Result<()> {
     let l = c.lang;
-    let a = &c.report.awards[0];
-    let (title, body, kind) = if premium {
-        (&a.title[..], &a.body[..], "p")
-    } else {
-        (
-            tr(l, "Год в одной фразе", "Your year in one line"),
-            &c.report.free[..],
-            "w",
-        )
-    };
-    let link = format!("https://t.me/ScratchAuthorEgoBot?start={kind}_{}", c.token);
-    let footer = format!(
-        "{} {}",
-        tr(l, "Текстовых постов:", "Text posts:"),
-        c.report.count
+    let premium = slot != c.free_slot;
+    let kind = if premium { "p" } else { "w" };
+    let award = &c.report.awards[slot];
+    let body = &award.body;
+    let link = format!(
+        "https://t.me/ScratchAuthorEgoBot?start={kind}_{slot}_{}",
+        c.token
     );
+    let rows = award
+        .receipt
+        .clone()
+        .unwrap_or_else(|| receipt::legacy(c.report.count, 4, l));
+    let sources = award
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            format!(
+                r#" <a href="https://t.me/{}/{id}">[{}]</a>"#,
+                c.channel,
+                i + 1
+            )
+        })
+        .collect::<String>();
     let caption = format!(
-        "{}\n{} {link}",
-        body,
-        tr(l, "🎁 Мои итоги →", "🎁 Get yours →")
+        "<b>{}</b>{sources}\n<a href=\"{link}\">🎁 {}</a>",
+        html_escape::encode_text(&award.title),
+        tr(l, "Получить свои итоги", "Get yours")
     );
-    let args = (c.channel.clone(), title.to_owned(), body.to_owned(), footer);
-    let image = tokio::task::spawn_blocking(move || {
-        render::png(&args.0, &args.1, &args.2, &args.3, premium)
-    })
-    .await?;
+    let details = render::lines(&rows).join("\n");
+    let channel = c.channel.clone();
+    let date = c.report.date;
+    let story = body.to_owned();
+    let image =
+        tokio::task::spawn_blocking(move || render::png(&channel, &story, &rows, date, l, premium))
+            .await?;
     if let Ok(bytes) = image {
         bot.send_photo(chat, InputFile::memory(bytes))
-            .caption(format!(
-                "{} {link}",
-                tr(l, "🎁 Получить свои итоги →", "🎁 Get yours →")
-            ))
+            .caption(caption)
+            .parse_mode(ParseMode::Html)
             .await?;
     } else {
+        let text = html_escape::encode_text(&format!("@{} · Wrapped 2026\n{body}", c.channel))
+            .into_owned();
         bot.send_message(
             chat,
-            format!("@{} · Wrapped 2026\n{title}\n{caption}", c.channel),
+            format!(
+                "{text}\n\n<pre>{}</pre>\n{caption}",
+                html_escape::encode_text(&details)
+            ),
         )
+        .parse_mode(ParseMode::Html)
         .await?;
     }
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE wrapped_cards SET sent_slots=array_append(sent_slots,$2),
+        delivered_at=CASE WHEN free_slot=$2 THEN coalesce(delivered_at,now()) ELSE delivered_at END
+        WHERE token=$1 AND NOT ($2=ANY(sent_slots))",
+            &[&c.token, &(slot as i16)],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn send_card(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, premium: bool) -> Result<()> {
+    let l = c.lang;
+    let others = (0..5).filter(|i| *i != c.free_slot);
     if premium {
-        let mut text = String::new();
-        for award in &c.report.awards {
-            let sources = award
-                .ids
-                .iter()
-                .map(|id| format!("https://t.me/{}/{id}", c.channel))
-                .collect::<Vec<_>>()
-                .join(" ");
-            text.push_str(&format!("{}\n{}\n{}\n\n", award.title, award.body, sources));
+        for (n, slot) in others.enumerate() {
+            if n > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            send_one(bot, chat, pool, c, slot).await?;
         }
-        bot.send_message(chat, text).await?;
         pool.get().await?.execute("UPDATE wrapped_cards SET premium_sent_at=coalesce(premium_sent_at,now()) WHERE token=$1",&[&c.token]).await?;
     } else {
-        pool.get()
-            .await?
-            .execute(
-                "UPDATE wrapped_cards SET delivered_at=coalesce(delivered_at,now()) WHERE token=$1",
-                &[&c.token],
-            )
-            .await?;
+        send_one(bot, chat, pool, c, c.free_slot).await?;
         let mut keys = vec![vec![Button::callback(
             if c.open {
                 tr(l, "Открыть снова", "Read again")
             } else {
-                tr(l, "🔓 Открыть · 1 кредит", "🔓 Unlock · 1 credit")
+                tr(l, "🔓 Все 4 · 1 кредит", "🔓 All 4 · 1 credit")
             },
             format!("w:open:{}", c.token),
         )]];
@@ -158,15 +177,16 @@ async fn send_card(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, premium: bool
         }
         bot.send_message(
             chat,
-            format!(
-                "{}\n\n{}",
-                c.report.hook,
-                tr(
-                    l,
-                    "Ответ и ещё три номинации — в полных итогах.",
-                    "Unlock the answer and three more awards."
-                )
-            ),
+            others
+                .map(|i| {
+                    format!(
+                        "{} {}",
+                        if c.open { "•" } else { "🔒" },
+                        c.report.awards[i].title
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
         )
         .reply_markup(Keys::new(keys))
         .await?;
@@ -304,7 +324,7 @@ pub(crate) async fn callback(
                     format!(
                         "@{} · {}",
                         c.channel,
-                        tr(lang, "Четыре номинации", "Four awards")
+                        tr(lang, "Четыре карточки", "Four cards")
                     ),
                     format!("wrap:{arg}"),
                     "XTR",

@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     // create analysis engine
-    let mut engine = match AnalysisEngine::new(pool.clone()) {
+    let engine = match AnalysisEngine::new(pool.clone()) {
         Ok(engine) => engine,
         Err(e) => {
             error!("Failed to create analysis engine: {}", e);

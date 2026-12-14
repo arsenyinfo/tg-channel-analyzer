@@ -6,6 +6,7 @@ pub fn generate_analysis_prompt(
     // create a version of messages without image URLs for LLM analysis
     let messages_for_llm: Vec<MessageDict> = messages
         .iter()
+        .filter(|m| m.has_text())
         .map(|msg| {
             MessageDict {
                 date: msg.date.clone(),
@@ -15,6 +16,9 @@ pub fn generate_analysis_prompt(
         })
         .collect();
 
+    if messages_for_llm.is_empty() {
+        return Err("No text to analyze".into());
+    }
     let messages_json = serde_json::to_string_pretty(&messages_for_llm)?;
 
     Ok(format!(

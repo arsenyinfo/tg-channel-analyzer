@@ -40,15 +40,15 @@ impl CallbackHandler {
         lang: Lang,
     ) -> InlineKeyboardMarkup {
         let professional_button = InlineKeyboardButton::callback(
-            lang.btn_professional_analysis(),
+            format!("{} · 1 💳", lang.btn_professional_analysis()),
             format!("analysis_professional_{}", channel_name),
         );
         let personal_button = InlineKeyboardButton::callback(
-            lang.btn_personal_analysis(),
+            format!("{} · 1 💳", lang.btn_personal_analysis()),
             format!("analysis_personal_{}", channel_name),
         );
         let roast_button = InlineKeyboardButton::callback(
-            lang.btn_roast_analysis(),
+            format!("{} · 1 💳", lang.btn_roast_analysis()),
             format!("analysis_roast_{}", channel_name),
         );
 

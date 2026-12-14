@@ -110,10 +110,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // shared analysis engine + channel locks, used by both recovery and the live dispatcher,
     // so per-channel serialization and the global rate limiters apply across both paths
-    let analysis_engine = Arc::new(Mutex::new(AnalysisEngine::new_with_sessions(
+    let analysis_engine = Arc::new(AnalysisEngine::new_with_sessions(
         pool.clone(),
         valid_sessions,
-    )?));
+    )?);
     let channel_locks: ChannelLocks = Arc::new(Mutex::new(HashMap::new()));
 
     // recover pending analyses from previous session
@@ -200,7 +200,7 @@ async fn wait_for_telegram_api(
 async fn recover_pending_analyses(
     user_manager: Arc<UserManager>,
     bot_token: &str,
-    analysis_engine: Arc<Mutex<AnalysisEngine>>,
+    analysis_engine: Arc<AnalysisEngine>,
     channel_locks: ChannelLocks,
 ) -> Result<Vec<JoinHandle<()>>, Box<dyn std::error::Error + Send + Sync>> {
     let pending_analyses = user_manager.get_pending_analyses().await?;
