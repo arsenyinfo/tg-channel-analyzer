@@ -37,6 +37,12 @@ async fn wrapped_unlock_is_atomic_and_bound_to_recipient() {
         INSERT INTO wrapped_cards(token,run_id,user_id,free_slot,delivered_at)
         VALUES('c',2,802,3,now()-interval '10 days')").await.unwrap();
     assert!(unlock(&db.pool, 802, "c", None).await.unwrap());
+    client.batch_execute("UPDATE wrapped_runs SET status='invalidated',report=NULL WHERE id=1;
+        INSERT INTO wrapped_runs(id,channel,lang,experiment,model,requester,reserved_usd,status,report)
+        VALUES(3,'sample','ru','wrapped-2026-v2','terra',801,0.01,'ready','{}'),
+              (4,'sample','en','wrapped-2026-v1','terra',801,0.01,'ready','{}');
+        INSERT INTO wrapped_cards(token,run_id,user_id) VALUES('ru',3,802)").await.unwrap();
+    assert!(unlock(&db.pool, 802, "ru", None).await.unwrap());
     assert_eq!(
         client
             .query_one("SELECT analysis_credits FROM users WHERE id=802", &[])

@@ -693,6 +693,16 @@ impl TelegramBot {
 
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Starting Telegram bot...");
+        // Operator overrides are loaded once, before dispatch. No extra DB wait on taps.
+        let overrides: HashMap<u64, String> = self.user_manager.pool().get().await?
+            .query("SELECT telegram_user_id,language_override FROM users WHERE language_override IS NOT NULL",&[]).await?
+            .into_iter().map(|r|(r.get::<_,i64>(0) as u64,r.get(1))).collect();
+        let apply_language = move |user: &mut teloxide::types::User| {
+            if let Some(code) = overrides.get(&user.id.0) {
+                user.language_code = Some(code.clone());
+            }
+        };
+        let callback_language = apply_language.clone();
 
         // The watchdog uses an OS thread so it can terminate a process even if the Tokio task
         // running the database driver loses a wake-up while a queue query is in flight.
@@ -728,13 +738,20 @@ impl TelegramBot {
             }))
             .branch(Update::filter_callback_query().endpoint({
                 let ctx = ctx.clone();
-                move |query: CallbackQuery| {
+                move |mut query: CallbackQuery| {
+                    callback_language(&mut query.from);
                     let ctx = ctx.clone();
                     async move { CallbackHandler::handle_callback_query(ctx, query).await }
                 }
             }))
             .branch(
                 Update::filter_message()
+                    .map(move |mut msg: Message| {
+                        if let Some(user) = msg.from.as_mut() {
+                            apply_language(user);
+                        }
+                        msg
+                    })
                     .branch(dptree::entry().filter_command::<Command>().endpoint({
                         let ctx = ctx.clone();
                         move |msg: Message, cmd: Command| {

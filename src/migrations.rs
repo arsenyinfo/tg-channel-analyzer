@@ -114,7 +114,7 @@ impl MigrationManager {
     }
 
     fn latest_version() -> i32 {
-        12 // increment this when adding new migrations
+        13 // increment this when adding new migrations
     }
 
     async fn run_pending_migrations(
@@ -467,6 +467,15 @@ impl MigrationManager {
                         ADD COLUMN sent_slots SMALLINT[] NOT NULL DEFAULT '{}';
                     ALTER TABLE wrapped_entries ADD COLUMN slot SMALLINT CHECK(slot BETWEEN 0 AND 4);
                     CREATE INDEX wrapped_paid_user ON wrapped_cards(user_id,run_id) WHERE unlocked_at IS NOT NULL;
+                ").await?,
+                13 => transaction.batch_execute("
+                    ALTER TABLE users ADD COLUMN IF NOT EXISTS language_override TEXT
+                        CHECK(language_override IN ('en','ru'));
+                    ALTER TABLE wrapped_runs DROP CONSTRAINT wrapped_runs_status_check,
+                        ADD CONSTRAINT wrapped_runs_status_check CHECK(status IN ('running','ready','failed','invalidated'));
+                    DROP INDEX wrapped_cache;
+                    CREATE UNIQUE INDEX wrapped_cache ON wrapped_runs(experiment,channel,lang)
+                        WHERE status IN ('running','ready');
                 ").await?,
                 _ => {}
             }

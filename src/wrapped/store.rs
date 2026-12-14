@@ -18,7 +18,7 @@ pub(super) struct Card {
 const ACCESS: &str = "SELECT r.channel,r.lang,r.report,EXISTS(
     SELECT FROM wrapped_cards paid JOIN wrapped_runs prior ON prior.id=paid.run_id
     WHERE paid.user_id=c.user_id AND paid.unlocked_at IS NOT NULL
-    AND prior.channel=r.channel AND prior.lang=r.lang
+    AND prior.channel=r.channel AND (prior.lang=r.lang OR prior.status='invalidated')
     AND prior.experiment IN ('wrapped-2026-v1','wrapped-2026-v2')
 ), c.free_slot FROM wrapped_cards c JOIN wrapped_runs r ON r.id=c.run_id
 WHERE c.token=$1 AND c.user_id=$2";
@@ -26,7 +26,8 @@ WHERE c.token=$1 AND c.user_id=$2";
 pub(super) async fn card(pool: &Pool, uid: i32, token: &str) -> Result<Card> {
     let row = pool.get().await?.query_one(ACCESS, &[&token, &uid]).await?;
     let lang = Lang::from_code(Some(row.get(1)));
-    let mut report: Report = serde_json::from_value(row.get(2))?;
+    let cached: Option<serde_json::Value> = row.try_get(2)?;
+    let mut report: Report = serde_json::from_value(cached.ok_or("wrapped invalidated")?)?;
     if report.awards.len() == 4 && !report.free.is_empty() {
         report.awards.insert(
             0,
@@ -103,7 +104,7 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
     tx.query_one("SELECT pg_advisory_xact_lock(7623417992)", &[])
         .await?;
     tx.execute("UPDATE wrapped_runs SET status='failed' WHERE status='running' AND created_at<now()-interval '6 minutes'",&[]).await?;
-    if let Some(row)=tx.query_opt("SELECT id,status FROM wrapped_runs WHERE experiment=$1 AND channel=$2 AND lang=$3 AND status<>'failed'",&[&EXP,&channel,&lang]).await?{
+    if let Some(row)=tx.query_opt("SELECT id,status FROM wrapped_runs WHERE experiment=$1 AND channel=$2 AND lang=$3 AND status IN ('running','ready')",&[&EXP,&channel,&lang]).await?{
         if row.get::<_,&str>(1)!="ready"{return Err("already running".into())}
         tx.commit().await?;
         return Ok(Slot::Cached(row.get(0)))
@@ -111,7 +112,7 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
     if !budget_available(&tx).await? {
         return Err("budget exhausted".into());
     }
-    let recent:i64=tx.query_one("SELECT count(*) FROM wrapped_runs WHERE requester=$1 AND created_at>now()-interval '24 hours'",&[&uid]).await?.get(0);
+    let recent:i64=tx.query_one("SELECT count(*) FROM wrapped_runs WHERE requester=$1 AND status<>'invalidated' AND created_at>now()-interval '24 hours'",&[&uid]).await?.get(0);
     if recent >= 3 {
         return Err("daily limit".into());
     }

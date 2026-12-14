@@ -359,9 +359,16 @@ pub(crate) async fn callback(
     .await;
     if let Err(e) = result {
         log::warn!("Wrapped unlock: {e}");
-        ctx.bot
-            .send_message(chat, lang.error_processing_request())
-            .await?;
+        let text = if e.to_string() == "wrapped invalidated" {
+            tr(
+                lang,
+                "Этот выпуск сброшен. Пришли канал заново и нажми «Итоги 2026».",
+                "This edition was reset. Send the channel again and tap 2026 Wrapped.",
+            )
+        } else {
+            lang.error_processing_request()
+        };
+        ctx.bot.send_message(chat, text).await?;
     }
     Ok(())
 }
