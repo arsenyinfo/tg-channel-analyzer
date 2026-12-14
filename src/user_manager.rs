@@ -159,6 +159,26 @@ impl UserManager {
         referrer_user_id: Option<i32>,
         language_code: Option<&str>,
     ) -> Result<(User, Option<ReferralRewardInfo>), Box<dyn Error + Send + Sync>> {
+        self.register(
+            telegram_user_id,
+            username,
+            first_name,
+            last_name,
+            language_code,
+            (referrer_user_id, None),
+        )
+        .await
+    }
+
+    pub(crate) async fn register(
+        &self,
+        telegram_user_id: i64,
+        username: Option<&str>,
+        first_name: Option<&str>,
+        last_name: Option<&str>,
+        language_code: Option<&str>,
+        (referrer_user_id, wrapped): (Option<i32>, Option<(&str, bool)>),
+    ) -> Result<(User, Option<ReferralRewardInfo>), Box<dyn Error + Send + Sync>> {
         let mut client = self.pool.get().await?;
         let transaction = client.transaction().await?;
         // Serialize first-time registration before checking existence, so concurrent
@@ -249,6 +269,16 @@ impl UserManager {
             telegram_user_id, user.analysis_credits
         );
 
+        if let Some((token, premium)) = wrapped {
+            transaction
+                .execute(
+                    "INSERT INTO wrapped_entries(user_id,token,premium)
+                SELECT $1,token,$3 FROM wrapped_cards WHERE token=$2 AND user_id<>$1
+                AND CASE WHEN $3 THEN premium_sent_at ELSE delivered_at END IS NOT NULL",
+                    &[&user.id, &token, &premium],
+                )
+                .await?;
+        }
         let reward_info = match referrer_user_id {
             Some(referrer_id) => {
                 info!(

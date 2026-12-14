@@ -1,0 +1,176 @@
+use super::{
+    generate::{self, Report, EXP},
+    Result,
+};
+use crate::localization::Lang;
+use deadpool_postgres::Pool;
+use std::time::Duration;
+
+pub(super) struct Card {
+    pub token: String,
+    pub channel: String,
+    pub lang: Lang,
+    pub report: Report,
+    pub open: bool,
+}
+
+pub(super) async fn card(pool: &Pool, uid: i32, token: &str) -> Result<Card> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT channel,lang,report,unlocked_at IS NOT NULL FROM wrapped_cards c
+        JOIN wrapped_runs r ON r.id=c.run_id WHERE token=$1 AND c.user_id=$2",
+            &[&token, &uid],
+        )
+        .await?;
+    Ok(Card {
+        token: token.into(),
+        channel: row.get(0),
+        lang: Lang::from_code(Some(row.get(1))),
+        report: serde_json::from_value(row.get(2))?,
+        open: row.get(3),
+    })
+}
+
+enum Slot {
+    Cached(i64),
+    Generate(i64),
+}
+
+async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) -> Result<Slot> {
+    let mut db = pool.get().await?;
+    let tx = db.transaction().await?;
+    // Only serialize the reservation, never hold a transaction over network calls.
+    tx.query_one("SELECT pg_advisory_xact_lock(7623417992)", &[])
+        .await?;
+    tx.execute("UPDATE wrapped_runs SET status='failed' WHERE status='running' AND created_at<now()-interval '6 minutes'",&[]).await?;
+    if let Some(row)=tx.query_opt("SELECT id,status FROM wrapped_runs WHERE experiment=$1 AND channel=$2 AND lang=$3 AND status<>'failed'",&[&EXP,&channel,&lang]).await?{
+        if row.get::<_,&str>(1)!="ready"{return Err("already running".into())}
+        tx.commit().await?;
+        return Ok(Slot::Cached(row.get(0)))
+    }
+    let limit = std::env::var("WRAPPED_BUDGET_USD")
+        .unwrap_or_else(|_| "100".into())
+        .parse::<f64>()?;
+    let used: f64 = tx
+        .query_one(
+            "SELECT COALESCE(sum(reserved_usd),0) FROM wrapped_runs WHERE experiment=$1",
+            &[&EXP],
+        )
+        .await?
+        .get(0);
+    // Allow headroom for tokenizer differences; keep reservation on uncertain failures.
+    let reserve = 0.13_f64;
+    if !limit.is_finite() || used + reserve > limit {
+        return Err("budget exhausted".into());
+    }
+    let recent:i64=tx.query_one("SELECT count(*) FROM wrapped_runs WHERE requester=$1 AND created_at>now()-interval '24 hours'",&[&uid]).await?.get(0);
+    if recent >= 3 {
+        return Err("daily limit".into());
+    }
+    let id = tx
+        .query_one(
+            "INSERT INTO wrapped_runs(experiment,channel,lang,model,requester,reserved_usd)
+        VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+            &[&EXP, &channel, &lang, &model, &uid, &reserve],
+        )
+        .await?
+        .get(0);
+    tx.commit().await?;
+    Ok(Slot::Generate(id))
+}
+
+pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> Result<Card> {
+    let model = generate::model(channel);
+    let code = if lang == Lang::Ru { "ru" } else { "en" };
+    let run = match reserve(pool, uid, channel, code, model).await? {
+        Slot::Cached(id) => id,
+        Slot::Generate(id) => {
+            let mut attempted = false;
+            let result = tokio::time::timeout(
+                Duration::from_secs(300),
+                generate::generate(channel, lang, model, &mut attempted),
+            )
+            .await;
+            let (report, usage, price) = match result {
+                Ok(Ok(v)) => v,
+                other => {
+                    pool.get()
+                        .await?
+                        .execute(
+                            "UPDATE wrapped_runs SET status='failed',
+                             reserved_usd=CASE WHEN $2 THEN reserved_usd ELSE 0 END WHERE id=$1",
+                            &[&id, &attempted],
+                        )
+                        .await?;
+                    return Err(match other {
+                        Err(_) => "Wrapped timeout".into(),
+                        Ok(Err(e)) => e,
+                        Ok(Ok(_)) => unreachable!(),
+                    });
+                }
+            };
+            pool.get()
+                .await?
+                .query_one(
+                    "UPDATE wrapped_runs SET report=$2,usage=$3,reserved_usd=$4,status='ready'
+                WHERE id=$1 AND status='running' RETURNING id",
+                    &[&id, &serde_json::to_value(report)?, &usage, &price],
+                )
+                .await?;
+            id
+        }
+    };
+    let token = format!("{:032x}", rand::random::<u128>());
+    let token: String = pool
+        .get()
+        .await?
+        .query_one(
+            "INSERT INTO wrapped_cards(token,run_id,user_id) VALUES($1,$2,$3)
+        ON CONFLICT(run_id,user_id) DO UPDATE SET run_id=excluded.run_id RETURNING token",
+            &[&token, &run, &uid],
+        )
+        .await?
+        .get(0);
+    card(pool, uid, &token).await
+}
+
+// A Stars invoice buys one credit and spends it in the same transaction.
+// A second distinct charge racing an unlock leaves the extra credit usable.
+pub async fn unlock(pool: &Pool, uid: i32, token: &str, charge: Option<&str>) -> Result<bool> {
+    let mut db = pool.get().await?;
+    let tx = db.transaction().await?;
+    let open:bool=tx.query_one("SELECT unlocked_at IS NOT NULL FROM wrapped_cards WHERE token=$1 AND user_id=$2 FOR UPDATE",&[&token,&uid]).await?.get(0);
+    let method = if let Some(charge) = charge {
+        let payload = format!("wrap:{token}");
+        let new=tx.execute("INSERT INTO payments(telegram_payment_charge_id,user_id,credits,stars_amount,invoice_payload)
+            VALUES($1,$2,1,100,$3) ON CONFLICT(telegram_payment_charge_id) DO NOTHING",&[&charge,&uid,&payload]).await?;
+        if new == 0 {
+            return Ok(open);
+        }
+        if open {
+            tx.execute(
+                "UPDATE users SET analysis_credits=analysis_credits+1,updated_at=now() WHERE id=$1",
+                &[&uid],
+            )
+            .await?;
+        }
+        "stars"
+    } else {
+        if open {
+            return Ok(true);
+        }
+        if tx.execute("UPDATE users SET analysis_credits=analysis_credits-1,updated_at=now() WHERE id=$1 AND analysis_credits>0",&[&uid]).await?==0{return Ok(false)}
+        "credit"
+    };
+    if !open {
+        tx.execute(
+            "UPDATE wrapped_cards SET unlocked_at=now(),paid_with=$2 WHERE token=$1",
+            &[&token, &method],
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}

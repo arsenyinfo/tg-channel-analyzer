@@ -31,7 +31,16 @@ impl CommandHandler {
         );
 
         match cmd {
+            Command::Wrapped => crate::wrapped::welcome(ctx, msg, lang, None).await?,
             Command::Start => {
+                if let Some(arg) = msg.text().and_then(|s| s.split_whitespace().nth(1)) {
+                    if arg == "wrapped" || arg.starts_with("w_") || arg.starts_with("p_") {
+                        let source = arg
+                            .split_once('_')
+                            .map(|(kind, t)| (t.to_owned(), kind == "p"));
+                        return crate::wrapped::welcome(ctx, msg, lang, source).await;
+                    }
+                }
                 Self::handle_start_command(ctx, msg, lang).await?;
             }
             Command::Stop => {

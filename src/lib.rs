@@ -14,3 +14,4 @@ pub mod session_manager;
 pub mod user_manager;
 pub mod utils;
 pub mod web_scraper;
+pub mod wrapped;

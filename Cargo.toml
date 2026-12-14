@@ -66,6 +66,8 @@ image = "0.25"
 lru = "0.12"
 rig-core = { version = "=0.41.0", default-features = false, features = ["rustls"] }
 sha2 = "0.10"
+fontdue = "0.9"
+tiktoken-rs = "0.9"
 
 tempfile = "3.0"
 

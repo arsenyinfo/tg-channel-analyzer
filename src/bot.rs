@@ -49,6 +49,8 @@ pub type ChannelLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 pub enum Command {
     #[command(description = "start the bot")]
     Start,
+    #[command(description = "2026 Wrapped")]
+    Wrapped,
     #[command(description = "stop campaign notifications")]
     Stop,
     #[command(description = "buy 1 analysis for 100 stars")]
@@ -80,7 +82,7 @@ impl TelegramBot {
     const MESSAGE_QUEUE_WATCHDOG_POLL: std::time::Duration = std::time::Duration::from_secs(10);
     const MESSAGE_QUEUE_BACKOFF_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    fn validate_and_normalize_channel(text: &str) -> Option<String> {
+    pub(crate) fn validate_and_normalize_channel(text: &str) -> Option<String> {
         // regex for valid telegram channel username (5-32 chars, alphanumeric and underscore)
         let channel_regex = Regex::new(r"^@([a-zA-Z0-9_]{5,32})$").unwrap();
 
@@ -717,7 +719,12 @@ impl TelegramBot {
                 let ctx = ctx.clone();
                 move |query: PreCheckoutQuery| {
                     let ctx = ctx.clone();
-                    async move { PaymentHandler::handle_pre_checkout_query(ctx.bot, query).await }
+                    async move {
+                        if query.invoice_payload.starts_with("wrap:") {
+                            return crate::wrapped::checkout(ctx, query).await;
+                        }
+                        PaymentHandler::handle_pre_checkout_query(ctx.bot, query).await
+                    }
                 }
             }))
             .branch(Update::filter_callback_query().endpoint({
@@ -825,6 +832,28 @@ impl TelegramBot {
                     }
                 };
 
+                if crate::wrapped::providers_configured() && msg.chat.is_private() {
+                    let mut keys = if user.analysis_credits > 0 {
+                        CallbackHandler::create_analysis_selection_keyboard(&channel_name, lang)
+                    } else {
+                        CallbackHandler::create_payment_keyboard(lang)
+                    };
+                    keys.inline_keyboard
+                        .insert(0, vec![crate::wrapped::button(&channel_name, lang)]);
+                    let label = if lang == Lang::Ru {
+                        "Первая карточка итогов бесплатна. Обычный анализ — 1 кредит.\nКредитов"
+                    } else {
+                        "First Wrapped card free. Regular analyses cost 1 credit each.\nCredits"
+                    };
+                    ctx.bot
+                        .send_message(
+                            msg.chat.id,
+                            format!("{channel_name}\n{label}: {}", user.analysis_credits),
+                        )
+                        .reply_markup(keys)
+                        .await?;
+                    return Ok(());
+                }
                 // check if user has credits
                 if user.analysis_credits <= 0 {
                     let bulk_discount =

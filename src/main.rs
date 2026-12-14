@@ -13,6 +13,7 @@ mod session_manager;
 mod user_manager;
 mod utils;
 mod web_scraper;
+mod wrapped;
 
 use analysis::AnalysisEngine;
 use bot::{ChannelLocks, TelegramBot};

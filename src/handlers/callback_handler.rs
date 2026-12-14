@@ -68,6 +68,13 @@ impl CallbackHandler {
         if let Some(data) = &query.data {
             if let Some(message) = &query.message {
                 match data.as_str() {
+                    d if d.starts_with("w:") => {
+                        let _ = ctx.bot.answer_callback_query(&query.id).await;
+                        let chat = Self::get_chat_id(message);
+                        if chat.0 == query.from.id.0 as i64 {
+                            crate::wrapped::callback(ctx, chat, d, lang).await?;
+                        }
+                    }
                     "buy_single" => {
                         Self::handle_buy_single_callback(ctx, message, &query, lang).await?;
                     }

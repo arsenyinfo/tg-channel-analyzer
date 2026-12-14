@@ -395,7 +395,8 @@ async fn migration_10_leaves_historical_copy_attribution_unassigned() {
                  DROP COLUMN copy_variant,
                  DROP COLUMN copy_assignment_bucket,
                  DROP COLUMN copy_version;
-             DELETE FROM schema_migrations WHERE version = 10;",
+             DROP TABLE wrapped_entries, wrapped_cards, wrapped_runs;
+             DELETE FROM schema_migrations WHERE version >= 10;",
         )
         .await
         .expect("Failed to recreate the version 9 campaign schema");

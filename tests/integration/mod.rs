@@ -13,6 +13,7 @@ mod analysis_idempotency_tests;
 mod campaign_tests;
 mod payment_handler_tests;
 mod pool_resilience_tests;
+mod wrapped_tests;
 
 /// test database configuration and setup
 pub struct TestDatabase {

@@ -114,7 +114,7 @@ impl MigrationManager {
     }
 
     fn latest_version() -> i32 {
-        10 // increment this when adding new migrations
+        11 // increment this when adding new migrations
     }
 
     async fn run_pending_migrations(
@@ -455,6 +455,11 @@ impl MigrationManager {
                                 (campaign_id, copy_version, copy_variant, variant);
                     "#;
                     transaction.batch_execute(migration_sql).await?;
+                }
+                11 => {
+                    transaction
+                        .batch_execute(include_str!("wrapped/schema.sql"))
+                        .await?
                 }
                 _ => {}
             }

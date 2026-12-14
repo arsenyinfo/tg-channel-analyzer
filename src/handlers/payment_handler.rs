@@ -107,6 +107,20 @@ impl PaymentHandler {
             }
         };
 
+        if let Some(token) = payment.invoice_payload.strip_prefix("wrap:") {
+            if payment.currency == "XTR" && payment.total_amount == SINGLE_PACKAGE_PRICE {
+                return crate::wrapped::paid(
+                    &self.user_manager,
+                    &bot,
+                    user.id,
+                    ChatId(telegram_user_id),
+                    token,
+                    &payment.telegram_payment_charge_id,
+                    lang,
+                )
+                .await;
+            }
+        }
         let Some((credits, expected_stars)) = Self::package_for_payload(&payment.invoice_payload)
         else {
             error!("Successful payment carried an unknown invoice payload");
