@@ -165,7 +165,11 @@ async fn send_card(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, premium: bool
             if c.open {
                 tr(l, "Открыть снова", "Read again")
             } else {
-                tr(l, "🔓 Все 4 · 1 кредит", "🔓 All 4 · 1 credit")
+                tr(
+                    l,
+                    "🔓 Открыть все 4 · 1 кредит",
+                    "🔓 Unlock all 4 · 1 credit",
+                )
             },
             format!("w:open:{}", c.token),
         )]];
@@ -175,21 +179,24 @@ async fn send_card(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, premium: bool
                 format!("w:buy:{}", c.token),
             )])
         }
-        bot.send_message(
-            chat,
-            others
-                .map(|i| {
-                    format!(
-                        "{} {}",
-                        if c.open { "•" } else { "🔒" },
-                        c.report.awards[i].title
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .reply_markup(Keys::new(keys))
-        .await?;
+        let titles = others
+            .map(|i| {
+                format!(
+                    "{} {}",
+                    if c.open { "•" } else { "🔒" },
+                    c.report.awards[i].title
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let intro = tr(
+            l,
+            "В твоих итогах ещё кое-что есть 👀",
+            "There's more to your 2026 👀",
+        );
+        bot.send_message(chat, format!("{intro}\n\n{titles}"))
+            .reply_markup(Keys::new(keys))
+            .await?;
     }
     Ok(())
 }
