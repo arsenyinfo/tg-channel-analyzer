@@ -3,7 +3,7 @@ mod posts;
 mod receipt;
 mod render;
 mod store;
-pub use store::unlock;
+pub use store::{report_budget, unlock};
 
 use crate::{
     bot::{BotContext, TelegramBot},

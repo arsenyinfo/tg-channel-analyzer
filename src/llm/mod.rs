@@ -368,6 +368,11 @@ async fn query_completion<M: CompletionModel>(
                 let status = e
                     .provider_response_status()
                     .map(|status| i32::from(status.as_u16()));
+                crate::utils::alert::provider_error(
+                    provider,
+                    status.map(|s| s as u16),
+                    &e.to_string(),
+                );
                 let retryable = match status {
                     Some(429) => true,
                     Some(value) => value >= 500,
@@ -754,6 +759,7 @@ async fn describe_single_image(
     if !response.status().is_success() {
         let status = response.status();
         let error_text = response.text().await.unwrap_or_default();
+        crate::utils::alert::provider_error("Gemini", Some(status.as_u16()), &error_text);
         return Err(ImageProcessingError::ApiCall(format!(
             "API error {}: {}",
             status, error_text

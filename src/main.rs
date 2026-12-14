@@ -94,6 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Initializing database...");
     let pool = CacheManager::create_pool().await?;
     MigrationManager::run_migrations(&pool).await?;
+    wrapped::report_budget(&pool).await;
 
     // wrap pool in Arc for sharing
     let pool = Arc::new(pool);

@@ -57,6 +57,45 @@ enum Slot {
     Generate(i64),
 }
 
+const RESERVE: f64 = 0.13;
+
+async fn budget_available(db: &impl deadpool_postgres::GenericClient) -> Result<bool> {
+    let limit = std::env::var("WRAPPED_BUDGET_USD")
+        .unwrap_or_else(|_| "100".into())
+        .parse::<f64>()?;
+    let used: f64 = db
+        .query_one(
+            "SELECT COALESCE(sum(reserved_usd),0) FROM wrapped_runs WHERE experiment IN ($1,'wrapped-2026-v1')",
+            &[&EXP],
+        )
+        .await?
+        .get(0);
+
+    let available = limit.is_finite() && used + RESERVE <= limit;
+    let (state, label) = if available {
+        ("resolved", "available")
+    } else {
+        ("firing", "exhausted; new generations paused")
+    };
+    crate::utils::alert::emit(
+        "wrapped-budget",
+        state,
+        &format!("Wrapped budget {label}: ${used:.3} used/reserved, ${limit:.2} limit."),
+    );
+    Ok(available)
+}
+
+pub async fn report_budget(pool: &Pool) {
+    let result: Result<bool> = async {
+        let db = pool.get().await?;
+        budget_available(&db).await
+    }
+    .await;
+    if result.is_err() {
+        crate::utils::alert::emit("wrapped-check", "event", "Cannot read Wrapped budget");
+    }
+}
+
 async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) -> Result<Slot> {
     let mut db = pool.get().await?;
     let tx = db.transaction().await?;
@@ -69,19 +108,7 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
         tx.commit().await?;
         return Ok(Slot::Cached(row.get(0)))
     }
-    let limit = std::env::var("WRAPPED_BUDGET_USD")
-        .unwrap_or_else(|_| "100".into())
-        .parse::<f64>()?;
-    let used: f64 = tx
-        .query_one(
-            "SELECT COALESCE(sum(reserved_usd),0) FROM wrapped_runs WHERE experiment IN ($1,'wrapped-2026-v1')",
-            &[&EXP],
-        )
-        .await?
-        .get(0);
-    // Allow headroom for tokenizer differences; keep reservation on uncertain failures.
-    let reserve = 0.13_f64;
-    if !limit.is_finite() || used + reserve > limit {
+    if !budget_available(&tx).await? {
         return Err("budget exhausted".into());
     }
     let recent:i64=tx.query_one("SELECT count(*) FROM wrapped_runs WHERE requester=$1 AND created_at>now()-interval '24 hours'",&[&uid]).await?.get(0);
@@ -92,7 +119,7 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
         .query_one(
             "INSERT INTO wrapped_runs(experiment,channel,lang,model,requester,reserved_usd)
         VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
-            &[&EXP, &channel, &lang, &model, &uid, &reserve],
+            &[&EXP, &channel, &lang, &model, &uid, &RESERVE],
         )
         .await?
         .get(0);
@@ -123,6 +150,7 @@ pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> R
                             &[&id, &attempted],
                         )
                         .await?;
+                    report_budget(pool).await;
                     return Err(match other {
                         Err(_) => "Wrapped timeout".into(),
                         Ok(Err(e)) => e,
@@ -138,6 +166,7 @@ pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> R
                     &[&id, &serde_json::to_value(report)?, &usage, &price],
                 )
                 .await?;
+            report_budget(pool).await;
             id
         }
     };

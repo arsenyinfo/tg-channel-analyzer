@@ -121,14 +121,21 @@ pub(super) async fn generate(
     *attempted = true;
     let response = request.send().await?;
     let status = response.status();
-    let reply: Value = response.json().await?;
+    let response_body = response.bytes().await?;
     if !status.is_success() {
+        crate::utils::alert::provider_error(
+            model,
+            Some(status.as_u16()),
+            &String::from_utf8_lossy(&response_body),
+        );
+        let reply: Value = serde_json::from_slice(&response_body).unwrap_or_default();
         return Err(format!(
             "Wrapped provider {status}: {} {}",
             reply["error"]["code"], reply["error"]["param"]
         )
         .into());
     }
+    let reply: Value = serde_json::from_slice(&response_body)?;
     let (text, usage, price) = if gem {
         let u = &reply["usageMetadata"];
         let input = u["promptTokenCount"]
