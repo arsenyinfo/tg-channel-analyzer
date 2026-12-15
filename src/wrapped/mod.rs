@@ -26,9 +26,7 @@ use teloxide::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(crate) fn providers_configured() -> bool {
-    ["OPENAI_API_KEY", "GEMINI_API_KEY"]
-        .iter()
-        .all(|k| std::env::var(k).is_ok_and(|s| !s.trim().is_empty()))
+    std::env::var("GEMINI_API_KEY").is_ok_and(|s| !s.trim().is_empty())
 }
 fn tr(lang: Lang, ru: &'static str, en: &'static str) -> &'static str {
     if lang == Lang::Ru {

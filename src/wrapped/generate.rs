@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-pub(super) const TERRA: &str = "gpt-6.1-terra";
+pub(super) const FLASH: &str = "gemini-3.8-flash";
 pub(super) const HYDROGEN: &str = "gemini-4-hydrogen";
 pub(super) const EXP: &str = "wrapped-2026-v2";
 
@@ -18,7 +18,7 @@ pub(super) fn seed(channel: &str) -> [u8; 32] {
 }
 pub(super) fn model(channel: &str) -> &'static str {
     if seed(channel)[0] < 128 {
-        TERRA
+        FLASH
     } else {
         HYDROGEN
     }
@@ -45,6 +45,17 @@ pub(super) struct Award {
     pub ids: Vec<i32>,
     #[serde(default, deserialize_with = "receipt::optional")]
     pub receipt: Option<Receipt>,
+}
+
+fn cost_usd(model: &str, input: u64, total: u64, date: chrono::NaiveDate) -> f64 {
+    // https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash
+    let (prompt, completion) =
+        if model == FLASH && date < chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() {
+            (0.75, 3.75)
+        } else {
+            (1.5, 7.5)
+        };
+    (input as f64 * prompt + total.saturating_sub(input) as f64 * completion) / 1e6
 }
 
 fn prompt(lang: Lang) -> String {
@@ -96,17 +107,20 @@ pub(super) async fn generate(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(110))
         .build()?;
-    let gem = model == HYDROGEN;
-    let request = if gem {
-        client.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"))
-        .header("x-goog-api-key",std::env::var("GEMINI_API_KEY")?)
-        .json(&json!({"systemInstruction":{"parts":[{"text":system}]},"contents":[{"parts":[{"text":posts}]}],
-            "generationConfig":{"responseMimeType":"application/json","maxOutputTokens":8192,"thinkingConfig":{"thinkingLevel":"LOW"}}}))
-    } else {
-        client.post("https://api.openai.com/v1/responses").bearer_auth(std::env::var("OPENAI_API_KEY")?)
-        .json(&json!({"model":model,"store":false,"instructions":system,"input":format!("Return JSON for these posts:\n{posts}"),"max_output_tokens":8192,
-            "reasoning":{"effort":"low"},"text":{"format":{"type":"json_object"}}}))
-    };
+    let request = client
+        .post(format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        ))
+        .header("x-goog-api-key", std::env::var("GEMINI_API_KEY")?)
+        .json(&json!({
+            "systemInstruction": {"parts":[{"text":system}]},
+            "contents": [{"parts":[{"text":posts}]}],
+            "generationConfig": {
+                "responseMimeType":"application/json",
+                "maxOutputTokens":8192,
+                "thinkingConfig":{"thinkingLevel":"LOW"}
+            }
+        }));
     *attempted = true;
     let response = request.send().await?;
     let status = response.status();
@@ -125,7 +139,7 @@ pub(super) async fn generate(
         .into());
     }
     let reply: Value = serde_json::from_slice(&response_body)?;
-    let (text, usage, price) = if gem {
+    let (text, usage, price) = {
         let u = &reply["usageMetadata"];
         let input = u["promptTokenCount"]
             .as_u64()
@@ -138,17 +152,8 @@ pub(super) async fn generate(
         (
             text,
             u,
-            (input as f64 * 1.5 + total.saturating_sub(input) as f64 * 7.5) / 1e6,
+            cost_usd(model, input, total, chrono::Utc::now().date_naive()),
         )
-    } else {
-        let u = &reply["usage"];
-        let input = u["input_tokens"].as_u64().ok_or("missing input usage")?;
-        let out = u["output_tokens"].as_u64().ok_or("missing output usage")?;
-        let text = reply["output"]
-            .as_array()
-            .and_then(|a| a.iter().find(|p| p["type"] == "message"))
-            .and_then(|m| m["content"][0]["text"].as_str());
-        (text, u, (input + 5 * out) as f64 / 1e6)
     };
     let mut report: Report = serde_json::from_str(text.ok_or("empty report")?)?;
     report.count = stats["posts"] as usize;
@@ -178,6 +183,16 @@ pub(super) async fn generate(
 mod tests {
     use super::*;
     #[test]
+    fn flash_discount_ends_in_january() {
+        let dec = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        assert_eq!(cost_usd(FLASH, 1_000_000, 2_000_000, dec), 4.5);
+        assert_eq!(
+            cost_usd(FLASH, 1_000_000, 2_000_000, dec.succ_opt().unwrap()),
+            9.
+        );
+        assert_eq!(cost_usd(HYDROGEN, 1_000_000, 2_000_000, dec), 9.);
+    }
+    #[test]
     fn wrapped_deep_links() {
         use crate::bot::Command;
         use teloxide::utils::command::BotCommands;
@@ -194,7 +209,8 @@ mod tests {
     #[ignore = "live provider call, costs tokens"]
     async fn live_wrapped() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let model = std::env::var("WRAPPED_TEST_MODEL").unwrap_or(HYDROGEN.into());
+        dotenvy::dotenv().ok();
+        let model = std::env::var("WRAPPED_TEST_MODEL").unwrap_or(FLASH.into());
         let lang = if std::env::var("WRAPPED_TEST_LANG").as_deref() == Ok("en") {
             Lang::En
         } else {
