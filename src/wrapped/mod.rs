@@ -203,7 +203,7 @@ async fn send_card(
         send_one(bot, chat, pool, c, c.free_slot).await?;
         let mut keys = vec![vec![Button::callback(
             if c.open {
-                tr(l, "Показать ещё раз", "Show again")
+                tr(l, "Показать ещё 4 карточки", "Show 4 more cards")
             } else {
                 tr(
                     l,
