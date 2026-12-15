@@ -83,7 +83,8 @@ fn page(html: &str, channel: &str, mut before: i32, posts: &mut Vec<Post>) -> Re
     let doc = Html::parse_document(html);
     let select = |s| Selector::parse(s).unwrap();
     let (time, body, count, forward) = (
-        select("time"),
+        // Telegram also uses <time> for video duration, before the post date.
+        select("time[datetime]"),
         select(".tgme_widget_message_text"),
         select(".tgme_widget_message_views"),
         select(".tgme_widget_message_forwarded_from"),
@@ -105,13 +106,14 @@ fn page(html: &str, channel: &str, mut before: i32, posts: &mut Vec<Post>) -> Re
         }
         found = true;
         before = before.min(id);
-        let date = DateTime::parse_from_rfc3339(
-            row.select(&time)
-                .next()
-                .and_then(|n| n.attr("datetime"))
-                .ok_or("missing date")?,
-        )?
-        .to_utc();
+        let Some(date) = row
+            .select(&time)
+            .filter_map(|n| n.attr("datetime"))
+            .find_map(|s| DateTime::parse_from_rfc3339(s).ok())
+        else {
+            continue;
+        };
+        let date = date.to_utc();
         if date.year() < 2026 {
             done = true;
             continue;
@@ -269,6 +271,26 @@ mod tests {
             assert!(got.iter().any(|p| p.id == m * 100));
         }
     }
+    #[test]
+    fn video_duration_is_not_a_date_and_undated_rows_advance_cursor() {
+        let mut posts = vec![];
+        let html = r#"
+            <a class="tme_messages_more" data-before="5"></a>
+            <div class="tgme_widget_message" data-post="foo/5"><time>0:42</time></div>
+            <div class="tgme_widget_message" data-post="foo/6">
+                <time datetime="invalid"></time><div class="tgme_widget_message_text">bad</div>
+            </div>
+            <div class="tgme_widget_message" data-post="foo/7">
+                <time class="message_video_duration">0:17</time>
+                <div class="tgme_widget_message_text">caption</div>
+                <time datetime="2026-12-01T10:00:00Z"></time>
+            </div>"#;
+        assert_eq!(page(html, "foo", 99, &mut posts).unwrap(), (5, false));
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].date, "2026-12-01");
+        assert_eq!(posts[0].text, "caption");
+    }
+
     #[test]
     fn public_page() {
         let mut posts = vec![];
