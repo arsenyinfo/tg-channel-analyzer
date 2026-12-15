@@ -7,6 +7,9 @@ pub use store::{report_budget, unlock};
 
 use crate::{
     bot::{BotContext, TelegramBot},
+    handlers::payment_handler::{
+        BULK_PACKAGE_AMOUNT, BULK_PACKAGE_PRICE, SINGLE_PACKAGE_AMOUNT, SINGLE_PACKAGE_PRICE,
+    },
     localization::Lang,
     user_manager::UserManager,
 };
@@ -34,11 +37,59 @@ fn tr(lang: Lang, ru: &'static str, en: &'static str) -> &'static str {
         en
     }
 }
-pub(crate) fn button(channel: &str, lang: Lang) -> Button {
-    Button::callback(
-        tr(lang, "🎁 Итоги 2026 · бесплатно", "🎁 2026 Wrapped · free"),
+pub(crate) fn channel_menu(channel: &str, lang: Lang, credits: i32) -> (String, Keys) {
+    let title = tr(lang, "Итоги 2026", "2026 Wrapped");
+    let hook = tr(
+        lang,
+        "Какая шутка оказалась прогнозом? А какой пост хочется тихо удалить?",
+        "Which joke turned out to be a prediction? Which post would you quietly delete?",
+    );
+    let offer = tr(
+        lang,
+        "Пять историй по постам канала. <b>Первая карточка бесплатно.</b>",
+        "Five stories from the channel’s posts. <b>First card free.</b>",
+    );
+    let primary = Button::callback(
+        tr(lang, "🎁 Открыть Итоги 2026", "🎁 Open 2026 Wrapped"),
         format!("w:new:{channel}"),
-    )
+    );
+    let (note, secondary) = if credits > 0 {
+        let note = match lang {
+            Lang::Ru => format!("Другие разборы — по 1 💳 · Баланс: {credits}"),
+            Lang::En => format!("Other analyses: 1 💳 each · Balance: {credits}"),
+        };
+        let buttons = [
+            ("professional", tr(lang, "💼 Работа", "💼 Career")),
+            ("personal", tr(lang, "🧠 Личность", "🧠 Personal")),
+            ("roast", tr(lang, "🔥 Прожарка", "🔥 Roast")),
+        ]
+        .into_iter()
+        .map(|(kind, label)| Button::callback(label, format!("analysis_{kind}_{channel}")))
+        .collect();
+        (note, buttons)
+    } else {
+        let note = tr(
+            lang,
+            "Кредиты для других разборов",
+            "Credits for other analyses",
+        );
+        let buttons = vec![
+            Button::callback(
+                format!("{SINGLE_PACKAGE_AMOUNT} 💳 · {SINGLE_PACKAGE_PRICE} ⭐"),
+                "buy_single",
+            ),
+            Button::callback(
+                format!("{BULK_PACKAGE_AMOUNT} 💳 · {BULK_PACKAGE_PRICE} ⭐"),
+                "buy_bulk",
+            ),
+        ];
+        (note.to_owned(), buttons)
+    };
+    let text = format!(
+        "<b>{title}</b> · {}\n\n{hook}\n\n{offer}\n\n<i>{note}</i>",
+        html_escape::encode_text(channel)
+    );
+    (text, Keys::new([vec![primary], secondary]))
 }
 
 pub(crate) async fn welcome(
@@ -148,8 +199,14 @@ async fn send_one(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, slot: usize) -
     Ok(())
 }
 
-async fn send_card(bot: &Bot, chat: ChatId, pool: &Pool, c: &Card, premium: bool) -> Result<()> {
-    let l = c.lang;
+async fn send_card(
+    bot: &Bot,
+    chat: ChatId,
+    pool: &Pool,
+    c: &Card,
+    premium: bool,
+    l: Lang,
+) -> Result<()> {
     let others = (0..5).filter(|i| *i != c.free_slot);
     if premium {
         for (n, slot) in others.enumerate() {
@@ -244,7 +301,7 @@ pub(crate) async fn paid(
             return Err("charge conflict".into());
         }
         let c = store::card(&pool, uid, token).await?;
-        send_card(bot, chat, &pool, &c, true).await
+        send_card(bot, chat, &pool, &c, true, lang).await
     }
     .await;
     if let Err(e) = result {
@@ -265,7 +322,12 @@ pub(crate) async fn callback(
         return Ok(());
     };
     let pool = ctx.user_manager.pool();
-    if action == "new" && providers_configured() {
+    if matches!(action, "new" | "ru" | "en") && providers_configured() {
+        let choice = match action {
+            "ru" => Some(Lang::Ru),
+            "en" => Some(Lang::En),
+            _ => None,
+        };
         let Some(channel) = TelegramBot::validate_and_normalize_channel(arg) else {
             return Ok(());
         };
@@ -298,8 +360,24 @@ pub(crate) async fn callback(
             let _permit = permit;
             let result: Result<()> = async {
                 let uid = user(&pool, chat).await?;
-                let c = store::issue(&pool, uid, &channel, lang).await?;
-                send_card(&ctx.bot, chat, &pool, &c, false).await
+                let Some(c) = store::issue(&pool, uid, &channel, choice).await? else {
+                    ctx.bot
+                        .send_message(
+                            chat,
+                            tr(
+                                lang,
+                                "На каком языке сделать карточки?",
+                                "Which language should the cards be in?",
+                            ),
+                        )
+                        .reply_markup(Keys::new([[
+                            Button::callback("Русский", format!("w:ru:@{channel}")),
+                            Button::callback("English", format!("w:en:@{channel}")),
+                        ]]))
+                        .await?;
+                    return Ok(());
+                };
+                send_card(&ctx.bot, chat, &pool, &c, false, lang).await
             }
             .await;
             if let Err(e) = result {
@@ -322,7 +400,7 @@ pub(crate) async fn callback(
         let uid = user(&pool, chat).await?;
         let c = store::card(&pool, uid, arg).await?;
         if c.open || (action == "open" && unlock(&pool, uid, arg, None).await?) {
-            send_card(&ctx.bot, chat, &pool, &c, true).await?;
+            send_card(&ctx.bot, chat, &pool, &c, true, lang).await?;
         } else if action == "buy" {
             ctx.bot
                 .send_invoice(
@@ -371,4 +449,44 @@ pub(crate) async fn callback(
         ctx.bot.send_message(chat, text).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    #[test]
+    fn wrapped_is_a_full_row_without_changing_actions() {
+        for lang in [Lang::Ru, Lang::En] {
+            for credits in [0, 3] {
+                let (text, keys) = channel_menu("@some_channel", lang, credits);
+                assert!(text.contains(tr(lang, "Первая карточка бесплатно", "First card free")));
+                let rows = keys.inline_keyboard;
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].len(), 1);
+                let actions = rows
+                    .iter()
+                    .flatten()
+                    .map(|btn| match &btn.kind {
+                        InlineKeyboardButtonKind::CallbackData(data) => data.as_str(),
+                        _ => panic!("expected callback"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actions[0], "w:new:@some_channel");
+                if credits == 0 {
+                    assert_eq!(actions[1..], ["buy_single", "buy_bulk"]);
+                } else {
+                    assert_eq!(
+                        actions[1..],
+                        [
+                            "analysis_professional_@some_channel",
+                            "analysis_personal_@some_channel",
+                            "analysis_roast_@some_channel"
+                        ]
+                    );
+                }
+            }
+        }
+    }
 }

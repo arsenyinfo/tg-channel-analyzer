@@ -849,23 +849,11 @@ impl TelegramBot {
                 };
 
                 if crate::wrapped::providers_configured() && msg.chat.is_private() {
-                    let mut keys = if user.analysis_credits > 0 {
-                        CallbackHandler::create_analysis_selection_keyboard(&channel_name, lang)
-                    } else {
-                        CallbackHandler::create_payment_keyboard(lang)
-                    };
-                    keys.inline_keyboard
-                        .insert(0, vec![crate::wrapped::button(&channel_name, lang)]);
-                    let label = if lang == Lang::Ru {
-                        "Кредитов"
-                    } else {
-                        "Credits"
-                    };
+                    let (text, keys) =
+                        crate::wrapped::channel_menu(&channel_name, lang, user.analysis_credits);
                     ctx.bot
-                        .send_message(
-                            msg.chat.id,
-                            format!("{channel_name} · {label}: {}", user.analysis_credits),
-                        )
+                        .send_message(msg.chat.id, text)
+                        .parse_mode(ParseMode::Html)
                         .reply_markup(keys)
                         .await?;
                     return Ok(());

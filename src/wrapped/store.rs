@@ -1,6 +1,6 @@
 use super::{
     generate::{self, Report, EXP},
-    Result,
+    posts, Result,
 };
 use crate::localization::Lang;
 use deadpool_postgres::Pool;
@@ -18,7 +18,8 @@ pub(super) struct Card {
 const ACCESS: &str = "SELECT r.channel,r.lang,r.report,EXISTS(
     SELECT FROM wrapped_cards paid JOIN wrapped_runs prior ON prior.id=paid.run_id
     WHERE paid.user_id=c.user_id AND paid.unlocked_at IS NOT NULL
-    AND prior.channel=r.channel AND (prior.lang=r.lang OR prior.status='invalidated')
+    AND prior.channel=r.channel AND (prior.lang=r.lang OR prior.status='invalidated'
+        OR (r.report->>'language_mode'='auto' AND prior.report->>'language_mode' IS NULL))
     AND prior.experiment IN ('wrapped-2026-v1','wrapped-2026-v2')
 ), c.free_slot FROM wrapped_cards c JOIN wrapped_runs r ON r.id=c.run_id
 WHERE c.token=$1 AND c.user_id=$2";
@@ -54,6 +55,8 @@ pub(super) async fn card(pool: &Pool, uid: i32, token: &str) -> Result<Card> {
 }
 
 enum Slot {
+    Discover,
+    Choose,
     Cached(i64),
     Generate(i64),
 }
@@ -97,17 +100,47 @@ pub async fn report_budget(pool: &Pool) {
     }
 }
 
-async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) -> Result<Slot> {
+async fn reserve(
+    pool: &Pool,
+    uid: i32,
+    channel: &str,
+    lang: Option<Lang>,
+    model: &str,
+) -> Result<Slot> {
     let mut db = pool.get().await?;
     let tx = db.transaction().await?;
     // Only serialize the reservation, never hold a transaction over network calls.
     tx.query_one("SELECT pg_advisory_xact_lock(7623417992)", &[])
         .await?;
     tx.execute("UPDATE wrapped_runs SET status='failed' WHERE status='running' AND created_at<now()-interval '6 minutes'",&[]).await?;
-    if let Some(row)=tx.query_opt("SELECT id,status FROM wrapped_runs WHERE experiment=$1 AND channel=$2 AND lang=$3 AND status IN ('running','ready')",&[&EXP,&channel,&lang]).await?{
-        if row.get::<_,&str>(1)!="ready"{return Err("already running".into())}
+    let code = lang.map(|l| if l == Lang::Ru { "ru" } else { "en" });
+    let rows = tx
+        .query(
+            "SELECT id,status,lang,report->>'language_mode' FROM wrapped_runs
+        WHERE experiment=$1 AND channel=$2 AND status IN ('running','ready') ORDER BY id DESC",
+            &[&EXP, &channel],
+        )
+        .await?;
+    for row in &rows {
+        let mode = row.get::<_, Option<&str>>(3);
+        if let Some(code) = code {
+            if row.get::<_, &str>(2) != code {
+                continue;
+            }
+        } else if mode == Some("choice") {
+            return Ok(Slot::Choose);
+        } else if mode != Some("auto") && row.get::<_, &str>(1) == "ready" {
+            continue;
+        }
+        if row.get::<_, &str>(1) != "ready" {
+            return Err("already running".into());
+        }
         tx.commit().await?;
-        return Ok(Slot::Cached(row.get(0)))
+        return Ok(Slot::Cached(row.get(0)));
+    }
+    // Older reports have no detection metadata. They may still be cache hits.
+    if lang.is_none() && !rows.is_empty() {
+        return Ok(Slot::Discover);
     }
     if !budget_available(&tx).await? {
         return Err("budget exhausted".into());
@@ -116,6 +149,9 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
     if recent >= 3 {
         return Err("daily limit".into());
     }
+    let Some(lang) = code else {
+        return Ok(Slot::Discover);
+    };
     let id = tx
         .query_one(
             "INSERT INTO wrapped_runs(experiment,channel,lang,model,requester,reserved_usd)
@@ -128,17 +164,50 @@ async fn reserve(pool: &Pool, uid: i32, channel: &str, lang: &str, model: &str) 
     Ok(Slot::Generate(id))
 }
 
-pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> Result<Card> {
+pub(super) async fn issue(
+    pool: &Pool,
+    uid: i32,
+    channel: &str,
+    choice: Option<Lang>,
+) -> Result<Option<Card>> {
     let model = generate::model(channel);
-    let code = if lang == Lang::Ru { "ru" } else { "en" };
-    let run = match reserve(pool, uid, channel, code, model).await? {
-        Slot::Cached(id) => id,
+    let mut slot = reserve(pool, uid, channel, choice, model).await?;
+    let mut history = None;
+    let mut lang = choice;
+    if matches!(slot, Slot::Discover) {
+        let all = tokio::time::timeout(Duration::from_secs(180), posts::history(channel)).await??;
+        lang = posts::language(&all);
+        if lang.is_none() {
+            return Ok(None);
+        }
+        history = Some(all);
+        slot = reserve(pool, uid, channel, lang, model).await?;
+    }
+    let run = match slot {
+        Slot::Choose => return Ok(None),
+        Slot::Discover => return Err("missing language".into()),
+        Slot::Cached(id) => {
+            if history.is_some() {
+                pool.get().await?.execute("UPDATE wrapped_runs SET report=jsonb_set(report,'{language_mode}',to_jsonb('auto'::text)) WHERE id=$1 AND status='ready'",&[&id]).await?;
+            }
+            id
+        }
         Slot::Generate(id) => {
             let mut attempted = false;
-            let result = tokio::time::timeout(
-                Duration::from_secs(300),
-                generate::generate(channel, lang, model, &mut attempted),
-            )
+            let result = tokio::time::timeout(Duration::from_secs(300), async {
+                let all = match history {
+                    Some(all) => all,
+                    None => posts::history(channel).await?,
+                };
+                generate::generate(
+                    channel,
+                    lang.ok_or("missing language")?,
+                    model,
+                    all,
+                    &mut attempted,
+                )
+                .await
+            })
             .await;
             let (report, usage, price) = match result {
                 Ok(Ok(v)) => v,
@@ -159,12 +228,14 @@ pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> R
                     });
                 }
             };
+            let mut json = serde_json::to_value(report)?;
+            json["language_mode"] = if choice.is_some() { "choice" } else { "auto" }.into();
             pool.get()
                 .await?
                 .query_one(
                     "UPDATE wrapped_runs SET report=$2,usage=$3,reserved_usd=$4,status='ready'
                 WHERE id=$1 AND status='running' RETURNING id",
-                    &[&id, &serde_json::to_value(report)?, &usage, &price],
+                    &[&id, &json, &usage, &price],
                 )
                 .await?;
             report_budget(pool).await;
@@ -184,7 +255,7 @@ pub(super) async fn issue(pool: &Pool, uid: i32, channel: &str, lang: Lang) -> R
         )
         .await?
         .get(0);
-    card(pool, uid, &token).await
+    card(pool, uid, &token).await.map(Some)
 }
 
 // A Stars invoice buys one credit and spends it in the same transaction.

@@ -1,4 +1,5 @@
 use super::Result;
+use crate::localization::Lang;
 use chrono::{DateTime, Datelike};
 use rand::{seq::SliceRandom, SeedableRng};
 use scraper::{Html, Selector};
@@ -11,6 +12,58 @@ pub(super) struct Post {
     pub date: String,
     pub views: u64,
     pub text: String,
+}
+
+// One vote per post, not per character: a pasted article shouldn't decide the year.
+pub(super) fn language(posts: &[Post]) -> Option<Lang> {
+    let (mut ru, mut en, mut mixed) = (0, 0, 0);
+    for post in posts {
+        let (mut cyr, mut latin, mut other) = (0, 0, 0);
+        let mut other_cyrillic = false;
+        for word in post.text.split_whitespace() {
+            let word = word.trim_start_matches(['(', '[', '<']);
+            if word.starts_with(['@', '#'])
+                || word.contains("://")
+                || word.starts_with("t.me/")
+                || word.starts_with("www.")
+            {
+                continue;
+            }
+            for c in word.chars().filter(|c| c.is_alphabetic()) {
+                match c {
+                    'А'..='я' | 'ё' | 'Ё' => cyr += 1,
+                    '\u{0400}'..='\u{04ff}' => {
+                        other_cyrillic = true;
+                        other += 1;
+                    }
+                    _ if c.is_ascii_alphabetic() => latin += 1,
+                    _ => other += 1,
+                }
+            }
+        }
+        if cyr + latin + other < 12 {
+            continue;
+        }
+        if other_cyrillic || other > 3 {
+            mixed += 1
+        } else if cyr * 5 >= (cyr + latin) * 3 {
+            ru += 1
+        } else if latin * 5 >= (cyr + latin) * 4 {
+            en += 1
+        } else {
+            mixed += 1
+        }
+    }
+    let total = ru + en + mixed;
+    if total < 3 {
+        None
+    } else if ru * 10 >= total * 7 {
+        Some(Lang::Ru)
+    } else if en * 10 >= total * 7 {
+        Some(Lang::En)
+    } else {
+        None
+    }
 }
 
 fn views(s: &str) -> u64 {
@@ -169,6 +222,36 @@ pub(super) fn sample(posts: &[Post], seed: [u8; 32]) -> Vec<&Post> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "reads public Telegram posts, no model call"]
+    async fn live_wrapped_language() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let posts = history("partially_unsupervised").await.unwrap();
+        println!("{} posts: {:?}", posts.len(), language(&posts));
+        assert_eq!(language(&posts), Some(Lang::Ru));
+    }
+    #[test]
+    fn card_language_votes() {
+        let ru="Проверил Claude и Codex на задаче с графиками https://example.org/a/long/url @another_handle";
+        let en = "Here are my favorite charts from last week.";
+        let detect = |texts: &[&str]| {
+            language(
+                &texts
+                    .iter()
+                    .map(|t| Post {
+                        id: 1,
+                        date: String::new(),
+                        text: t.to_string(),
+                        views: 0,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(detect(&[ru, ru, ru, &en.repeat(100)]), Some(Lang::Ru));
+        assert_eq!(detect(&[en, en, en, ru]), Some(Lang::En));
+        assert_eq!(detect(&[ru, ru, en, en]), None);
+        assert_eq!(detect(&["123", "@foo", "🚀"]), None);
+    }
     #[test]
     fn balances_months() {
         let posts = (0..1200)
