@@ -146,13 +146,6 @@ impl Lang {
         }
     }
 
-    pub fn error_prompt_generation(&self) -> &'static str {
-        match self {
-            Lang::En => "❌ <b>Analysis Error</b>\n\nFailed to generate analysis prompt. No credits were consumed.",
-            Lang::Ru => "❌ <b>Ошибка анализа</b>\n\nНе удалось сгенерировать промпт. Кредиты не были списаны.",
-        }
-    }
-
     pub fn error_ai_service(&self) -> &'static str {
         match self {
             Lang::En => "❌ <b>Analysis Error</b>\n\nFailed to complete analysis due to AI service issues. Please try again later.\n\nNo credits were consumed for this request.",
@@ -196,7 +189,7 @@ impl Lang {
                 • I'll validate the channel and show analysis options\n\
                 • Choose your preferred analysis type\n\
                 • Get detailed results in seconds!\n\n\
-                ⚠️ <b>Note:</b> Only text content is analyzed. Channels with mostly images or videos may not work well.\n\n\
+                I read posts and sample up to 12 photos. I skip videos.\n\n\
                 ⚡ <b>Analysis Types:</b>\n\
                 • 💼 Professional: Expert assessment for hiring\n\
                 • 🧠 Personal: Psychological profile insights\n\
@@ -218,7 +211,7 @@ impl Lang {
                 • Я проверю канал и покажу варианты анализа\n\
                 • Выберите тип анализа\n\
                 • Получите результаты за секунды!\n\n\
-                ⚠️ <b>Важно:</b> Анализируется только текст. Каналы с фото/видео могут не подойти.\n\n\
+                Читаю посты и смотрю до 12 фото. Видео пропускаю.\n\n\
                 ⚡ <b>Типы анализа:</b>\n\
                 • 💼 Профессиональный: оценка для найма\n\
                 • 🧠 Личностный: психологический профиль\n\
@@ -245,7 +238,7 @@ impl Lang {
                 • I'll validate the channel and show analysis options\n\
                 • Choose your preferred analysis type\n\
                 • Get detailed results in seconds!\n\n\
-                ⚠️ <b>Note:</b> Only text content is analyzed. Channels with mostly images or videos may not work well.\n\n\
+                I read posts and sample up to 12 photos. I skip videos.\n\n\
                 ⚡ <b>Analysis Types:</b>\n\
                 • 💼 Professional: Expert assessment for hiring\n\
                 • 🧠 Personal: Psychological profile insights\n\
@@ -261,7 +254,7 @@ impl Lang {
                 • Я проверю канал и покажу варианты анализа\n\
                 • Выберите тип анализа\n\
                 • Получите результаты за секунды!\n\n\
-                ⚠️ <b>Важно:</b> Анализируется только текст. Каналы с фото/видео могут не подойти.\n\n\
+                Читаю посты и смотрю до 12 фото. Видео пропускаю.\n\n\
                 ⚡ <b>Типы анализа:</b>\n\
                 • 💼 Профессиональный: оценка для найма\n\
                 • 🧠 Личностный: психологический профиль\n\
@@ -658,12 +651,12 @@ impl Lang {
             Lang::En => format!(
                 "🎯 <b>Channel:</b> <code>{channel_name}</code>\n\n\
                 Please choose the type of analysis you'd like to perform:\n\n\
-                ⚠️ <b>Note:</b> Only text content is analyzed. Channels consisting mostly of images or videos may not yield accurate results."
+                I read posts and sample up to 12 photos. I skip videos."
             ),
             Lang::Ru => format!(
                 "🎯 <b>Канал:</b> <code>{channel_name}</code>\n\n\
                 Выберите тип анализа:\n\n\
-                ⚠️ <b>Важно:</b> Анализируется только текст. Каналы с фото/видео могут не дать точных результатов."
+                Читаю посты и смотрю до 12 фото. Видео пропускаю."
             ),
         }
     }

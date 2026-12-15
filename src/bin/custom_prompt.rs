@@ -54,21 +54,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
-    // validate channel first
-    info!("Validating channel: {}", args.channel);
-    let is_valid = match engine.validate_channel(&args.channel).await {
-        Ok(valid) => valid,
-        Err(e) => {
-            error!("Channel validation failed: {}", e);
-            std::process::exit(1);
-        }
-    };
-
-    if !is_valid {
-        error!("Channel {} not found or not accessible", args.channel);
-        std::process::exit(1);
-    }
-
     // get messages (from cache or fresh)
     info!("Preparing analysis data for channel: {}", args.channel);
     let analysis_data = match engine.prepare_analysis_data(&args.channel).await {
@@ -87,7 +72,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     // format messages as JSON for injection into prompt
-    let messages_json = serde_json::to_string_pretty(&analysis_data.messages)?;
+    let mut messages = analysis_data.messages;
+    messages.retain(|m| m.has_text());
+    if messages.is_empty() {
+        return Err("Custom text prompts require posts with text".into());
+    }
+    for message in &mut messages {
+        message.images = None;
+    }
+    let messages_json = serde_json::to_string_pretty(&messages)?;
 
     // create the full prompt by combining user prompt with messages
     let full_prompt = format!(

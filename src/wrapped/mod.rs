@@ -241,7 +241,7 @@ pub(crate) async fn callback(
                     "already running"=>tr(lang,"Карточка уже готовится.","Already working on it."),
                     "daily limit"=>tr(lang,"Лимит: 3 новых канала за 24 часа.","Limit: 3 new channels per 24 hours."),
                     "budget exhausted"=>tr(lang,"Новые итоги временно недоступны.","New Wrapped requests are paused."),
-                    _=>tr(lang,"Не удалось собрать итоги. Нужно хотя бы три публичных текстовых поста за 2026 год.","Couldn't build Wrapped. At least three public text posts from 2026 are required.")
+                    _=>tr(lang,"Не удалось собрать итоги. Нужно хотя бы три публичных поста с текстом или фото за 2026 год.","Couldn't build Wrapped. At least three public posts with text or photos from 2026 are required.")
                 };
                 let _ = ctx.bot.send_message(chat, reason).await;
             }

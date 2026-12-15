@@ -45,8 +45,8 @@ html-escape = "0.2.13"
 comrak = "0.39.1"
 rand = "0.8"
 scraper = "0.18"
-image = { version = "0.25", default-features = false, features = ["png"] }
-lru = "0.12"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
 rig-core = { version = "=0.41.0", default-features = false, features = ["rustls"] }
 sha2 = "0.10"
 fontdue = "0.9"

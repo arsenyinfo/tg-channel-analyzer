@@ -1,17 +1,19 @@
 use super::Result;
 use crate::localization::Lang;
-use chrono::{DateTime, Datelike};
+use chrono::Datelike;
 use rand::{seq::SliceRandom, SeedableRng};
-use scraper::{Html, Selector};
+
 use serde::Serialize;
 use std::time::Duration;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Post {
     pub id: i32,
     pub date: String,
     pub views: u64,
     pub text: String,
+    #[serde(skip)]
+    pub photo: Option<String>,
 }
 
 // One vote per post, not per character: a pasted article shouldn't decide the year.
@@ -66,81 +68,32 @@ pub(super) fn language(posts: &[Post]) -> Option<Lang> {
     }
 }
 
-fn views(s: &str) -> u64 {
-    let s = s.trim();
-    let (value, scale) = if let Some(v) = s.strip_suffix('K') {
-        (v, 1000.)
-    } else if let Some(v) = s.strip_suffix('M') {
-        (v, 1_000_000.)
-    } else {
-        (s, 1.)
-    };
-    (value.replace(',', ".").parse::<f64>().unwrap_or_default() * scale) as u64
-}
-
-// Move the cursor even for forwarded and media-only posts.
 fn page(html: &str, channel: &str, mut before: i32, posts: &mut Vec<Post>) -> Result<(i32, bool)> {
-    let doc = Html::parse_document(html);
-    let select = |s| Selector::parse(s).unwrap();
-    let (time, body, count, forward) = (
-        // Telegram also uses <time> for video duration, before the post date.
-        select("time[datetime]"),
-        select(".tgme_widget_message_text"),
-        select(".tgme_widget_message_views"),
-        select(".tgme_widget_message_forwarded_from"),
-    );
-    let end = select("a.tme_messages_more[data-before]");
-    let mut done = doc.select(&end).next().is_none();
+    let page = crate::telegram_posts::parse(html, channel);
+    let mut done = !page.more;
     let upper = before;
-    let mut found = false;
-    for row in doc.select(&select(".tgme_widget_message[data-post]")) {
-        let Some((name, id)) = row.attr("data-post").and_then(|v| v.split_once('/')) else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case(channel) {
+    for p in page.posts {
+        if p.id >= upper {
             continue;
         }
-        let id: i32 = id.parse()?;
-        if id >= upper {
-            continue;
-        }
-        found = true;
-        before = before.min(id);
-        let Some(date) = row
-            .select(&time)
-            .filter_map(|n| n.attr("datetime"))
-            .find_map(|s| DateTime::parse_from_rfc3339(s).ok())
-        else {
-            continue;
-        };
-        let date = date.to_utc();
+        before = before.min(p.id);
+        let Some(date) = p.date else { continue };
         if date.year() < 2026 {
             done = true;
             continue;
         }
-        if date.year() != 2026 || row.select(&forward).next().is_some() {
+        if date.year() != 2026 || p.forwarded || (p.text.is_empty() && p.photo.is_none()) {
             continue;
         }
-        let Some(node) = row.select(&body).next() else {
-            continue;
-        };
-        let text = node.text().collect::<Vec<_>>().join(" ");
-        if text.trim().is_empty() {
-            continue;
-        }
-        let views = row
-            .select(&count)
-            .next()
-            .map(|n| views(&n.text().collect::<String>()))
-            .unwrap_or_default();
         posts.push(Post {
-            id,
-            date: date.date_naive().to_string(),
-            views,
-            text,
+            id: p.id,
+            date: date.to_string(),
+            views: p.views,
+            text: p.text,
+            photo: p.photo,
         });
     }
-    if !found {
+    if before == upper {
         return Err("no public channel history".into());
     }
     Ok((before, done))
@@ -241,6 +194,7 @@ mod tests {
                 &texts
                     .iter()
                     .map(|t| Post {
+                        photo: None,
                         id: 1,
                         date: String::new(),
                         text: t.to_string(),
@@ -258,6 +212,7 @@ mod tests {
     fn balances_months() {
         let posts = (0..1200)
             .map(|id| Post {
+                photo: None,
                 id,
                 date: format!("2026-{:02}-01", id / 100 + 1),
                 views: (1200 - id) as u64,

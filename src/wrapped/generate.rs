@@ -66,25 +66,42 @@ fn prompt(lang: Lang) -> String {
     format!("{}\n\n{editor}", include_str!("common.txt"))
 }
 
-fn input(all: &[posts::Post], channel: &str, system: &str) -> Result<(String, Vec<i32>)> {
+fn input(
+    all: &[posts::Post],
+    channel: &str,
+    system: &str,
+    photo_count: usize,
+) -> Result<Vec<posts::Post>> {
     let tokenizer = tiktoken_rs::o200k_base_singleton();
-    let mut budget = 24500 - tokenizer.encode_ordinary(system).len();
+    let mut budget =
+        24500usize.saturating_sub(tokenizer.encode_ordinary(system).len() + photo_count * 1100);
     let mut selected = vec![];
     for p in posts::sample(all, seed(channel)) {
         let cost = tokenizer.encode_ordinary(&serde_json::to_string(p)?).len() + 2;
         if cost <= budget {
             budget -= cost;
-            selected.push(p)
+            selected.push(p.clone())
         }
     }
-    if selected.len() < 3 {
-        return Err("not enough usable text".into());
-    }
     selected.sort_by_key(|p| p.id);
-    Ok((
-        serde_json::to_string(&selected)?,
-        selected.iter().map(|p| p.id).collect(),
-    ))
+    Ok(selected)
+}
+
+fn parts(
+    mut posts: Vec<posts::Post>,
+    photos: Vec<crate::photos::Photo>,
+) -> Result<(Vec<Value>, Vec<i32>)> {
+    // A post with no caption and a failed/unsampled image is not evidence.
+    posts.retain(|p| !p.text.is_empty() || photos.iter().any(|photo| photo.id == p.id));
+    if posts.len() < 3 {
+        return Err("insufficient posts".into());
+    }
+    let mut parts = vec![json!({"text":serde_json::to_string(&posts)?})];
+    for photo in photos {
+        parts.push(json!({"text":format!("Photo for post {}:",photo.id)}));
+        parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":photo.jpeg}}));
+    }
+    Ok((parts, posts.iter().map(|p| p.id).collect()))
 }
 
 pub(super) async fn generate(
@@ -102,8 +119,14 @@ pub(super) async fn generate(
     );
     let name = channel.to_owned();
     let instructions = system.clone();
-    let (posts, ids) =
-        tokio::task::spawn_blocking(move || input(&all, &name, &instructions)).await??;
+    let limit = crate::photos::budget(all.iter().map(|p| (p.text.as_str(), p.photo.is_some())));
+    let posts =
+        tokio::task::spawn_blocking(move || input(&all, &name, &instructions, limit)).await??;
+    let sources = posts
+        .iter()
+        .filter_map(|p| Some((p.id, p.photo.clone()?)))
+        .collect();
+    let (parts, ids) = parts(posts, crate::photos::load(sources, limit).await)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(110))
         .build()?;
@@ -114,7 +137,7 @@ pub(super) async fn generate(
         .header("x-goog-api-key", std::env::var("GEMINI_API_KEY")?)
         .json(&json!({
             "systemInstruction": {"parts":[{"text":system}]},
-            "contents": [{"parts":[{"text":posts}]}],
+            "contents": [{"parts":parts}],
             "generationConfig": {
                 "responseMimeType":"application/json",
                 "maxOutputTokens":8192,
@@ -182,6 +205,37 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_only_cites_loaded_photos_or_text() {
+        let rows = (1..=4)
+            .map(|id| posts::Post {
+                id,
+                views: 1,
+                date: "2026-03-01".into(),
+                text: if id <= 2 {
+                    format!("post {id}")
+                } else {
+                    String::new()
+                },
+                photo: Some("private-url".into()),
+            })
+            .collect::<Vec<_>>();
+        assert!(parts(rows.clone(), vec![]).is_err());
+        let (payload, ids) = parts(
+            rows,
+            vec![crate::photos::Photo {
+                id: 3,
+                jpeg: "YWJj".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(payload[2]["inlineData"]["data"], "YWJj");
+        assert!(!serde_json::to_string(&payload)
+            .unwrap()
+            .contains("private-url"));
+    }
     #[test]
     fn flash_discount_ends_in_january() {
         let dec = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();

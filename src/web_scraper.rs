@@ -1,6 +1,6 @@
 use log::{debug, error, info};
 use reqwest::Client;
-use scraper::{Html, Selector};
+
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -146,11 +146,16 @@ impl TelegramWebScraper {
         normalized_url: &str,
         max_pages: usize,
     ) -> Result<Vec<MessageDict>, WebScrapingError> {
+        let channel = normalized_url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
         // initialize cookies first
         self.initialize_cookies(normalized_url).await?;
 
         let mut all_messages = Vec::new();
-        let mut before_id: Option<i64>;
+        let mut before_id = None;
 
         // get initial page
         info!("Fetching initial page: {}", normalized_url);
@@ -161,7 +166,8 @@ impl TelegramWebScraper {
         let html_content = response.text().await?;
         debug!("Initial page content length: {}", html_content.len());
 
-        let (mut messages, last_id) = self.extract_messages_from_html(&html_content)?;
+        let (mut messages, last_id) =
+            Self::extract_messages_from_html(&html_content, channel, before_id);
         all_messages.append(&mut messages);
         before_id = last_id;
 
@@ -232,7 +238,8 @@ impl TelegramWebScraper {
                 response_text
             };
 
-            let (mut page_messages, last_id) = self.extract_messages_from_html(&html_content)?;
+            let (mut page_messages, last_id) =
+                Self::extract_messages_from_html(&html_content, channel, before_id);
 
             // Forwarded posts still advance the raw cursor even when none of this page's
             // messages are retained. Stop only when there is no progress toward older posts,
@@ -316,124 +323,28 @@ impl TelegramWebScraper {
     }
 
     fn extract_messages_from_html(
-        &self,
-        html_content: &str,
-    ) -> Result<(Vec<MessageDict>, Option<i64>), WebScrapingError> {
-        let document = Html::parse_document(html_content);
-
-        // css selectors equivalent to Python's BeautifulSoup
-        let message_wrap_selector = Selector::parse("div.tgme_widget_message_wrap")
-            .map_err(|e| WebScrapingError::ParseError(format!("Invalid selector: {}", e)))?;
-
-        let data_post_selector = Selector::parse("div[data-post]")
-            .map_err(|e| WebScrapingError::ParseError(format!("Invalid selector: {}", e)))?;
-
-        let forwarded_selector = Selector::parse("div.tgme_widget_message_forwarded_from")
-            .map_err(|e| WebScrapingError::ParseError(format!("Invalid selector: {}", e)))?;
-
-        let text_selector = Selector::parse("div.tgme_widget_message_text")
-            .map_err(|e| WebScrapingError::ParseError(format!("Invalid selector: {}", e)))?;
-
-        let image_selector = Selector::parse("a.tgme_widget_message_photo_wrap")
-            .map_err(|e| WebScrapingError::ParseError(format!("Invalid selector: {}", e)))?;
-
-        let mut messages = Vec::new();
-        let mut all_message_ids = Vec::new();
-
-        let message_wraps: Vec<_> = document.select(&message_wrap_selector).collect();
-        debug!("Found {} message wraps", message_wraps.len());
-
-        for wrap in message_wraps {
-            let mut current_message_id: Option<i64> = None;
-
-            // extract message ID from data-post attribute
-            if let Some(message_elem) = wrap.select(&data_post_selector).next() {
-                if let Some(data_post) = message_elem.value().attr("data-post") {
-                    // data-post format is "channel_name/message_id" or "channel_name/message_idg"
-                    if let Some(post_id_str) = data_post.split('/').next_back() {
-                        // remove any non-numeric suffixes like 'g'
-                        let numeric_part: String =
-                            post_id_str.chars().filter(|c| c.is_ascii_digit()).collect();
-                        if !numeric_part.is_empty() {
-                            if let Ok(id) = numeric_part.parse::<i64>() {
-                                current_message_id = Some(id);
-                                all_message_ids.push(id);
-                            }
-                        }
-                    }
-                }
+        html: &str,
+        channel: &str,
+        before: Option<i32>,
+    ) -> (Vec<MessageDict>, Option<i32>) {
+        let page = crate::telegram_posts::parse(html, channel);
+        let mut cursor = None;
+        let mut messages = vec![];
+        for p in page.posts {
+            if before.is_some_and(|id| p.id >= id) {
+                continue;
             }
-
-            // check if this is a forwarded message
-            if wrap.select(&forwarded_selector).next().is_some() {
-                continue; // skip forwarded messages
+            cursor = Some(cursor.unwrap_or(p.id).min(p.id));
+            if p.forwarded || (p.text.is_empty() && p.photo.is_none()) {
+                continue;
             }
-
-            // extract images
-            let mut image_urls = Vec::new();
-            for image_elem in wrap.select(&image_selector) {
-                if let Some(style_attr) = image_elem.value().attr("style") {
-                    // extract URL from background-image: url('...')
-                    if style_attr.contains("background-image") {
-                        if let Some(start) = style_attr.find("url('") {
-                            let url_start = start + 5;
-                            if let Some(end) = style_attr[url_start..].find("')") {
-                                let image_url = &style_attr[url_start..url_start + end];
-                                // skip emoji images and duplicates
-                                if !image_url.contains("/emoji/")
-                                    && !image_urls.contains(&image_url.to_string())
-                                {
-                                    image_urls.push(image_url.to_string());
-                                    debug!("Found image URL: {}", image_url);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // find the message text container
-            if let Some(text_elem) = wrap.select(&text_selector).next() {
-                let text = text_elem
-                    .text()
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string();
-                if (!text.is_empty() || !image_urls.is_empty()) && current_message_id.is_some() {
-                    messages.push(MessageDict {
-                        date: None, // date extraction can be added later if needed
-                        message: Some(text),
-                        images: if image_urls.is_empty() {
-                            None
-                        } else {
-                            Some(image_urls)
-                        },
-                    });
-                }
-            } else if !image_urls.is_empty() && current_message_id.is_some() {
-                // message with only images, no text
-                messages.push(MessageDict {
-                    date: None,
-                    message: None,
-                    images: Some(image_urls),
-                });
-            }
+            messages.push(MessageDict {
+                date: p.date.map(|d| d.to_string()),
+                message: (!p.text.is_empty()).then_some(p.text),
+                images: p.photo.map(|url| vec![url]),
+            });
         }
-
-        // for pagination, we need the minimum (oldest) message ID from this page
-        let last_message_id = if !all_message_ids.is_empty() {
-            let min_id = *all_message_ids.iter().min().unwrap();
-            debug!(
-                "Message IDs on page: {:?}, using {} for next pagination",
-                all_message_ids, min_id
-            );
-            Some(min_id)
-        } else {
-            None
-        };
-
-        Ok((messages, last_message_id))
+        (messages, cursor)
     }
 }
 

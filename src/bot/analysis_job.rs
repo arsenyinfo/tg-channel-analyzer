@@ -73,16 +73,24 @@ impl BotContext {
             }
         };
 
-        if analysis_data.messages.is_empty() {
-            bot.send_message(user_chat_id, lang.error_no_messages())
-                .parse_mode(ParseMode::Html)
-                .await?;
-            return Err("No messages found in channel".into());
-        }
-
         let cache = &analysis_engine.cache;
+        let prompt = match crate::prompts::analysis::AnalysisPrompt::prepare(
+            &analysis_data.messages,
+        )
+        .await
+        {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                bot.send_message(user_chat_id, lang.error_no_messages())
+                    .parse_mode(ParseMode::Html)
+                    .await?;
+                return Err(e);
+            }
+        };
+        let (primary, _) = crate::llm::analysis_query::configured_models()?;
+        let mut cache_key = prompt.key(primary);
         let cached_result = cache
-            .load_llm_result(&analysis_data.cache_key)
+            .load_llm_result(&cache_key)
             .await
             .filter(|result| result.has_section(analysis_type));
 
@@ -90,21 +98,6 @@ impl BotContext {
             info!("Using cached LLM result for channel {}", channel_name);
             (cached_result, "cache")
         } else {
-            let prompt =
-                match crate::prompts::analysis::generate_analysis_prompt(&analysis_data.messages) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        error!(
-                            "Failed to generate analysis prompt for channel {}: {}",
-                            channel_name, e
-                        );
-                        bot.send_message(user_chat_id, lang.error_prompt_generation())
-                            .parse_mode(ParseMode::Html)
-                            .await?;
-                        return Err(e);
-                    }
-                };
-
             info!(
                 "Querying LLM for {} analysis of channel {}...",
                 analysis_type, channel_name
@@ -114,7 +107,7 @@ impl BotContext {
                 "channel_analysis",
                 Some(analysis_id),
             );
-            let mut result =
+            let (mut result, model) =
                 match crate::llm::analysis_query::query_and_parse_analysis(&prompt, &llm_context)
                     .await
                 {
@@ -130,6 +123,7 @@ impl BotContext {
                         return Err(e);
                     }
                 };
+            cache_key = prompt.key(model);
             result.messages_count = analysis_data.messages.len();
 
             if !result.has_section(analysis_type) {
@@ -137,10 +131,7 @@ impl BotContext {
                     .await?;
                 return Err("Missing requested analysis section".into());
             }
-            if let Err(e) = cache
-                .save_llm_result(&analysis_data.cache_key, &result)
-                .await
-            {
+            if let Err(e) = cache.save_llm_result(&cache_key, &result).await {
                 error!("Failed to cache analysis result for channel {channel_name}: {e}");
             }
             (result, "generated")
@@ -149,12 +140,7 @@ impl BotContext {
 
         let remaining_credits = self
             .user_manager
-            .atomic_complete_analysis(
-                analysis_id,
-                user_id,
-                result_source,
-                Some(&analysis_data.cache_key),
-            )
+            .atomic_complete_analysis(analysis_id, user_id, result_source, Some(&cache_key))
             .await?;
         self.deliver_or_refund(&job, result, remaining_credits)
             .await

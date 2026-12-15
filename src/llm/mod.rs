@@ -289,6 +289,23 @@ pub async fn query_llm_with_context(
     model_stage: &str,
     response_round: u32,
 ) -> Result<LLMResponse, Box<dyn std::error::Error + Send + Sync>> {
+    query_message(
+        rig_core::message::Message::user(prompt),
+        model,
+        context,
+        model_stage,
+        response_round,
+    )
+    .await
+}
+
+async fn query_message(
+    prompt: rig_core::message::Message,
+    model: &str,
+    context: Option<&LlmRunContext>,
+    model_stage: &str,
+    response_round: u32,
+) -> Result<LLMResponse, Box<dyn std::error::Error + Send + Sync>> {
     info!("Querying LLM with model: {}", model);
 
     if model == ANALYSIS_MODEL {
@@ -327,7 +344,7 @@ pub async fn query_llm_with_context(
 #[allow(clippy::too_many_arguments)]
 async fn query_completion<M: CompletionModel>(
     completion_model: &M,
-    prompt: &str,
+    prompt: rig_core::message::Message,
     model: &str,
     provider: &str,
     context: Option<&LlmRunContext>,
@@ -336,7 +353,7 @@ async fn query_completion<M: CompletionModel>(
     response_usage: fn(&M::Response) -> ResponseUsage<'_>,
 ) -> Result<LLMResponse, Box<dyn std::error::Error + Send + Sync>> {
     for attempt in 0..=MAX_RETRIES {
-        let mut request = completion_model.completion_request(prompt);
+        let mut request = completion_model.completion_request(prompt.clone());
         if provider == "gemini" {
             get_gemini_rate_limiter().wait_for_api_call().await;
         } else {

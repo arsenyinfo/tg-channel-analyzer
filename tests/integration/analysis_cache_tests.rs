@@ -42,6 +42,26 @@ async fn unusable_history_never_becomes_a_hit() {
 }
 
 #[tokio::test]
+async fn photo_only_posts_survive_history_cache_but_not_text_only_prompts() {
+    let db = TestDatabase::create_fresh().await.unwrap();
+    let cache = CacheManager::new(db.pool.clone());
+    let rows = vec![MessageDict {
+        date: None,
+        message: None,
+        images: Some(vec!["post:channel/42".into()]),
+    }];
+    cache
+        .save_channel_messages("@channel", &rows)
+        .await
+        .unwrap();
+    let hit = cache.load_channel_messages("@channel").await.unwrap();
+    assert_eq!(hit[0].images, rows[0].images);
+    assert!(generate_analysis_prompt(&hit).is_err());
+    drop(cache);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn regenerated_result_repairs_partial_cache() {
     let db = TestDatabase::create_fresh().await.unwrap();
     let cache = CacheManager::new(db.pool.clone());

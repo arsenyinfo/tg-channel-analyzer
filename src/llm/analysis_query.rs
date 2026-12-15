@@ -1,9 +1,14 @@
 use crate::cache::{AnalysisQuotes, AnalysisResult};
 use crate::llm::{
-    configured_api_key, extract_tag, query_llm_with_context, LlmRunContext, ANALYSIS_MODEL,
-    GEMINI_KEY_ENV, OPENAI_KEY_ENV,
+    configured_api_key, extract_tag, query_message, LlmRunContext, ANALYSIS_MODEL, GEMINI_KEY_ENV,
+    OPENAI_KEY_ENV,
 };
+use crate::prompts::analysis::AnalysisPrompt;
 use log::{error, info, warn};
+use rig_core::{
+    message::{ImageDetail, ImageMediaType, Message, UserContent},
+    OneOrMany,
+};
 
 const FALLBACK_MODEL: &str = "gemini-3.8-flash";
 
@@ -22,7 +27,7 @@ fn model_order(
     }
 }
 
-fn configured_models() -> Result<(&'static str, Option<&'static str>), &'static str> {
+pub(crate) fn configured_models() -> Result<(&'static str, Option<&'static str>), &'static str> {
     model_order(
         configured_api_key(OPENAI_KEY_ENV).is_some(),
         configured_api_key(GEMINI_KEY_ENV).is_some(),
@@ -40,22 +45,35 @@ fn section_quote(response: &str, section: &str, body: Option<&str>) -> Option<St
     })
 }
 
-pub async fn query_and_parse_analysis(
-    prompt: &str,
+fn message(prompt: &AnalysisPrompt) -> Message {
+    let mut content = OneOrMany::one(UserContent::text(&prompt.text));
+    for photo in &prompt.photos {
+        content.push(UserContent::text(format!("Photo for post {}:", photo.id)));
+        content.push(UserContent::image_base64(
+            &photo.jpeg,
+            Some(ImageMediaType::JPEG),
+            Some(ImageDetail::Low),
+        ));
+    }
+    Message::User { content }
+}
+
+pub(crate) async fn query_and_parse_analysis(
+    prompt: &AnalysisPrompt,
     context: &LlmRunContext,
-) -> Result<AnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(AnalysisResult, &'static str), Box<dyn std::error::Error + Send + Sync>> {
     // retries the API call for one model; parses each response once (extract_tag is
     // deterministic, so re-parsing the same response can never help)
     async fn try_model(
-        prompt: &str,
+        prompt: &AnalysisPrompt,
         model: &str,
         model_stage: &str,
         response_attempts: u32,
         context: &LlmRunContext,
     ) -> Result<AnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         for response_attempt in 0..response_attempts {
-            match query_llm_with_context(
-                prompt,
+            match query_message(
+                message(prompt),
                 model,
                 Some(context),
                 model_stage,
@@ -145,19 +163,47 @@ pub async fn query_and_parse_analysis(
 
     let (primary, fallback) = configured_models()?;
     match try_model(prompt, primary, "primary", 2, context).await {
-        Ok(result) => Ok(result),
+        Ok(result) => Ok((result, primary)),
         Err(e) => {
             let Some(fallback) = fallback else {
                 return Err(e);
             };
             warn!("{primary} failed: {e}. Falling back to {fallback}");
-            try_model(prompt, fallback, "fallback", 2, context).await
+            try_model(prompt, fallback, "fallback", 2, context)
+                .await
+                .map(|result| (result, fallback))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_provider_payloads_include_the_image() {
+        use rig_core::providers::{
+            gemini::completion::gemini_api_types::Content, openai::responses_api::InputItem,
+        };
+        let msg = super::message(&super::AnalysisPrompt {
+            text: "prompt".into(),
+            photos: vec![crate::photos::Photo {
+                id: 7,
+                jpeg: "YWJj".into(),
+            }],
+        });
+        let openai: Vec<InputItem> = msg.clone().try_into().unwrap();
+        let gemini: Content = msg.try_into().unwrap();
+        for body in [
+            serde_json::to_string(&openai).unwrap(),
+            serde_json::to_string(&gemini).unwrap(),
+        ] {
+            assert!(
+                body.contains("image/jpeg")
+                    && body.contains("YWJj")
+                    && body.contains("Photo for post 7")
+            );
+        }
+    }
+
     use super::{
         model_order, section_quote, ANALYSIS_MODEL, FALLBACK_MODEL, MISSING_ANALYSIS_KEYS,
     };

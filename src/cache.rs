@@ -1,9 +1,7 @@
 use deadpool_postgres::{Config, Pool, PoolConfig, Runtime, Timeouts};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
 use std::env;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -80,7 +78,7 @@ impl CacheManager {
                 let messages_json: serde_json::Value = row.get(0);
                 match serde_json::from_value::<Vec<MessageDict>>(messages_json) {
                     Ok(mut msg_vec) => {
-                        msg_vec.retain(MessageDict::has_text);
+                        msg_vec.retain(MessageDict::usable);
                         if msg_vec.is_empty() {
                             return None;
                         }
@@ -119,7 +117,7 @@ impl CacheManager {
         channel_name: &str,
         messages: &[MessageDict],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !messages.iter().any(MessageDict::has_text) {
+        if !messages.iter().any(MessageDict::usable) {
             return Ok(());
         }
         let client = self.pool.get().await?;
@@ -142,27 +140,6 @@ impl CacheManager {
             channel_name
         );
         Ok(())
-    }
-
-    // llm result cache
-    fn hash_content<T: Hash>(content: &T) -> String {
-        let mut hasher = DefaultHasher::new();
-        content.hash(&mut hasher);
-        format!("{:x}", hasher.finish())
-    }
-
-    fn get_llm_cache_key(
-        messages: &[MessageDict],
-        prompt_type: &str,
-        cache_version: &str,
-        model: &str,
-    ) -> String {
-        let cache_input = (messages, prompt_type, cache_version, model);
-        Self::hash_content(&cache_input)
-    }
-
-    pub fn get_analysis_cache_key(&self, messages: &[MessageDict]) -> String {
-        Self::get_llm_cache_key(messages, "analysis", "v3", crate::llm::ANALYSIS_MODEL)
     }
 
     pub async fn load_llm_result(&self, cache_key: &str) -> Option<AnalysisResult> {
@@ -262,30 +239,6 @@ pub struct AnalysisQuotes {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn messages() -> Vec<MessageDict> {
-        vec![MessageDict {
-            date: Some("2026-08-13".to_string()),
-            message: Some("hello".to_string()),
-            images: None,
-        }]
-    }
-
-    #[test]
-    fn llm_cache_key_includes_model_and_cache_version() {
-        let messages = messages();
-        let current =
-            CacheManager::get_llm_cache_key(&messages, "analysis", "v3", "gemini-3.7-flash");
-
-        assert_ne!(
-            current,
-            CacheManager::get_llm_cache_key(&messages, "analysis", "v3", "gemini-3-flash-preview",)
-        );
-        assert_ne!(
-            current,
-            CacheManager::get_llm_cache_key(&messages, "analysis", "v2", "gemini-3.7-flash",)
-        );
-    }
 
     #[test]
     fn cached_analyses_without_quotes_are_still_readable() {

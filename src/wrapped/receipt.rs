@@ -135,6 +135,7 @@ mod tests {
         let mut posts = vec![];
         for id in 1..=120 {
             posts.push(Post {
+                photo: None,
                 id,
                 date: "2026-02-14".into(),
                 views: id as u64,
