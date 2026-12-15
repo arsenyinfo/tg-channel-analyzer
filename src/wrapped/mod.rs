@@ -38,42 +38,25 @@ fn tr(lang: Lang, ru: &'static str, en: &'static str) -> &'static str {
     }
 }
 pub(crate) fn channel_menu(channel: &str, lang: Lang, credits: i32) -> (String, Keys) {
-    let title = tr(lang, "Итоги 2026", "2026 Wrapped");
-    let hook = tr(
-        lang,
-        "Какая шутка оказалась прогнозом? А какой пост хочется тихо удалить?",
-        "Which joke turned out to be a prediction? Which post would you quietly delete?",
-    );
-    let offer = tr(
-        lang,
-        "Пять историй по постам канала. <b>Первая карточка бесплатно.</b>",
-        "Five stories from the channel’s posts. <b>First card free.</b>",
-    );
     let primary = Button::callback(
-        tr(lang, "🎁 Открыть Итоги 2026", "🎁 Open 2026 Wrapped"),
+        tr(
+            lang,
+            "🎁 Итоги 2026 · 1 карточка бесплатно",
+            "🎁 2026 Wrapped · first card free",
+        ),
         format!("w:new:{channel}"),
     );
-    let (note, secondary) = if credits > 0 {
-        let note = match lang {
-            Lang::Ru => format!("Другие разборы — по 1 💳 · Баланс: {credits}"),
-            Lang::En => format!("Other analyses: 1 💳 each · Balance: {credits}"),
-        };
-        let buttons = [
+    let secondary = if credits > 0 {
+        [
             ("professional", tr(lang, "💼 Работа", "💼 Career")),
             ("personal", tr(lang, "🧠 Личность", "🧠 Personal")),
             ("roast", tr(lang, "🔥 Прожарка", "🔥 Roast")),
         ]
         .into_iter()
         .map(|(kind, label)| Button::callback(label, format!("analysis_{kind}_{channel}")))
-        .collect();
-        (note, buttons)
+        .collect()
     } else {
-        let note = tr(
-            lang,
-            "Кредиты для других разборов",
-            "Credits for other analyses",
-        );
-        let buttons = vec![
+        vec![
             Button::callback(
                 format!("{SINGLE_PACKAGE_AMOUNT} 💳 · {SINGLE_PACKAGE_PRICE} ⭐"),
                 "buy_single",
@@ -82,11 +65,11 @@ pub(crate) fn channel_menu(channel: &str, lang: Lang, credits: i32) -> (String, 
                 format!("{BULK_PACKAGE_AMOUNT} 💳 · {BULK_PACKAGE_PRICE} ⭐"),
                 "buy_bulk",
             ),
-        ];
-        (note.to_owned(), buttons)
+        ]
     };
+    let balance = tr(lang, "Кредитов", "Credits");
     let text = format!(
-        "<b>{title}</b> · {}\n\n{hook}\n\n{offer}\n\n<i>{note}</i>",
+        "{} · {balance}: {credits}",
         html_escape::encode_text(channel)
     );
     (text, Keys::new([vec![primary], secondary]))
@@ -461,7 +444,18 @@ mod menu_tests {
         for lang in [Lang::Ru, Lang::En] {
             for credits in [0, 3] {
                 let (text, keys) = channel_menu("@some_channel", lang, credits);
-                assert!(text.contains(tr(lang, "Первая карточка бесплатно", "First card free")));
+                assert_eq!(
+                    text,
+                    format!(
+                        "@some_channel · {}: {credits}",
+                        tr(lang, "Кредитов", "Credits")
+                    )
+                );
+                assert!(keys.inline_keyboard[0][0].text.contains(tr(
+                    lang,
+                    "1 карточка бесплатно",
+                    "first card free"
+                )));
                 let rows = keys.inline_keyboard;
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[0].len(), 1);
