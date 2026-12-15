@@ -1,36 +1,21 @@
-mod analysis;
-mod backend_config;
-mod bot;
-mod cache;
-mod campaign_schedule;
-mod handlers;
-mod llm;
-mod localization;
-mod migrations;
-mod prompts;
-mod rate_limiters;
-mod session_manager;
-mod user_manager;
-mod utils;
-mod web_scraper;
-mod wrapped;
-
-use analysis::AnalysisEngine;
-use bot::{ChannelLocks, TelegramBot};
-use cache::CacheManager;
 use clap::Parser;
-use localization::Lang;
 use log::{error, info, warn};
-use migrations::MigrationManager;
-use session_manager::{SessionManager, ValidationResult};
-use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::requests::Requester;
-use tokio::sync::{Mutex, Semaphore};
+use tg_main::{
+    analysis::AnalysisEngine,
+    bot::BotContext,
+    cache::CacheManager,
+    llm,
+    migrations::MigrationManager,
+    session_manager::{SessionManager, ValidationResult},
+    user_manager::UserManager,
+    wrapped,
+};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use user_manager::UserManager;
 
 #[derive(Parser)]
 #[command(name = "tg-analyzer")]
@@ -115,19 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         pool.clone(),
         valid_sessions,
     )?);
-    let channel_locks: ChannelLocks = Arc::new(Mutex::new(HashMap::new()));
-
-    // recover pending analyses from previous session
-    info!("Recovering pending analyses...");
-    let recovery_handles = recover_pending_analyses(
-        user_manager.clone(),
-        &bot_token,
-        analysis_engine.clone(),
-        channel_locks.clone(),
-    )
-    .await?;
-
-    let bot = TelegramBot::new(&bot_token, user_manager, analysis_engine, channel_locks).await?;
+    let bot = BotContext::new(&bot_token, user_manager, analysis_engine);
+    let recovery_handles = recover_pending_analyses(&bot).await?;
 
     // spawn dispatcher in a task so a panic doesn't crash the runtime
     let dispatcher_result = tokio::spawn(async move { bot.run().await }).await;
@@ -199,12 +173,9 @@ async fn wait_for_telegram_api(
 /// recovers and resumes pending analyses from previous session.
 /// returns JoinHandles so the caller can abort them on shutdown.
 async fn recover_pending_analyses(
-    user_manager: Arc<UserManager>,
-    bot_token: &str,
-    analysis_engine: Arc<AnalysisEngine>,
-    channel_locks: ChannelLocks,
+    bot: &BotContext,
 ) -> Result<Vec<JoinHandle<()>>, Box<dyn std::error::Error + Send + Sync>> {
-    let pending_analyses = user_manager.get_pending_analyses().await?;
+    let pending_analyses = bot.user_manager.get_pending_analyses().await?;
 
     if pending_analyses.is_empty() {
         info!("No pending analyses to recover");
@@ -216,18 +187,12 @@ async fn recover_pending_analyses(
         pending_analyses.len()
     );
 
-    // create bot instance for recovery
-    let bot = Arc::new(teloxide::Bot::new(bot_token));
-
     // limit concurrent recovery tasks to avoid overwhelming APIs
     let semaphore = Arc::new(Semaphore::new(3));
 
     let mut handles = Vec::new();
     for analysis in pending_analyses {
-        let bot_clone = bot.clone();
-        let analysis_engine_clone = analysis_engine.clone();
-        let user_manager_clone = user_manager.clone();
-        let channel_locks_clone = channel_locks.clone();
+        let ctx = bot.clone();
         let semaphore_clone = semaphore.clone();
 
         info!(
@@ -246,29 +211,9 @@ async fn recover_pending_analyses(
                 analysis.id, analysis.channel_name, analysis.analysis_type
             );
 
-            let lang = Lang::from_code(analysis.language.as_deref());
-
-            if let Err(e) = TelegramBot::perform_single_analysis(
-                bot_clone,
-                teloxide::types::ChatId(analysis.telegram_user_id),
-                analysis.channel_name.clone(),
-                analysis.analysis_type.clone(),
-                analysis_engine_clone,
-                user_manager_clone.clone(),
-                analysis.user_id,
-                analysis.id,
-                channel_locks_clone,
-                lang,
-            )
-            .await
-            {
-                error!("Failed to recover analysis {}: {}", analysis.id, e);
-                if let Err(mark_err) = user_manager_clone.mark_analysis_failed(analysis.id).await {
-                    error!(
-                        "Failed to mark recovered analysis {} as failed: {}",
-                        analysis.id, mark_err
-                    );
-                }
+            let id = analysis.id;
+            if let Err(e) = ctx.run_analysis(analysis).await {
+                error!("Failed to recover analysis {id}: {e}");
             }
         });
         handles.push(handle);

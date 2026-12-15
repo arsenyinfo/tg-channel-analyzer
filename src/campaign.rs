@@ -1,5 +1,7 @@
+mod copy;
 use chrono::{DateTime, Duration, NaiveTime, Utc};
 use chrono_tz::Tz;
+use copy::{render_credit_addendum, render_message};
 use deadpool_postgres::{GenericClient, Pool};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -297,8 +299,8 @@ impl CampaignManager {
             counts.add(candidate);
             let (variant, grant, _) = assignment(campaign_key, candidate, config);
             counts.add_assignment(variant, grant);
-            if variant != Variant::Holdout {
-                counts.add_copy(copy_assignment(campaign_key, candidate, variant).0);
+            if let Some((copy, _)) = copy_assignment(campaign_key, candidate, variant) {
+                counts.add_copy(copy);
             }
         }
 
@@ -418,11 +420,7 @@ impl CampaignManager {
 
         for candidate in candidates {
             let (variant, grant, assignment_bucket) = assignment(campaign_key, &candidate, config);
-            let copy = if variant == Variant::Holdout {
-                None
-            } else {
-                Some(copy_assignment(campaign_key, &candidate, variant))
-            };
+            let copy = copy_assignment(campaign_key, &candidate, variant);
             let copy_variant = copy.map(|(copy_variant, _)| copy_variant);
             let copy_variant_label = copy_variant.map(CopyVariant::as_str);
             let copy_assignment_bucket = copy.map(|(_, bucket)| i32::from(bucket));
@@ -558,129 +556,7 @@ impl CampaignManager {
     pub async fn report(&self, campaign_key: &str) -> Result<Vec<(String, i64)>, CampaignError> {
         let client = self.pool.get().await?;
         let rows = client
-            .query(
-                "WITH scoped_recipients AS (
-                    SELECT cr.*,
-                           COALESCE(cs.reason = 'experiment_exclusion', FALSE) AS excluded
-                    FROM campaign_recipients cr
-                    JOIN campaigns c ON c.id = cr.campaign_id
-                    JOIN users u ON u.id = cr.user_id
-                    LEFT JOIN campaign_suppressions cs
-                           ON cs.telegram_user_id = u.telegram_user_id
-                    WHERE c.campaign_key = $1
-                 ),
-                 included_recipients AS (
-                    SELECT * FROM scoped_recipients WHERE NOT excluded
-                 ),
-                 recipient_outcomes AS (
-                    SELECT cr.*,
-                           EXISTS (
-                               SELECT 1 FROM user_analyses ua
-                               WHERE ua.user_id = cr.user_id
-                                 AND ua.status = 'completed' AND ua.delivered_at IS NOT NULL
-                                 AND ua.delivered_at >= cr.enrolled_at
-                                 AND ua.delivered_at < cr.enrolled_at + INTERVAL '7 days'
-                           ) AS analysis_7d,
-                           EXISTS (
-                               SELECT 1 FROM payments p
-                               WHERE p.user_id = cr.user_id
-                                 AND p.created_at >= cr.enrolled_at
-                                 AND p.created_at < cr.enrolled_at + INTERVAL '14 days'
-                           ) AS payment_14d
-                    FROM included_recipients cr
-                 )
-                 SELECT label, count FROM (
-                    SELECT 'campaign:status:' || status AS label, 1::BIGINT AS count
-                    FROM campaigns WHERE campaign_key = $1
-                    UNION ALL
-                    SELECT 'recipient:' || cohort || ':' || variant AS label, COUNT(*) AS count
-                    FROM included_recipients
-                    GROUP BY cohort, variant
-                    UNION ALL
-                    SELECT 'recipient_copy:' || cohort || ':' || variant || ':'
-                           || COALESCE(copy_version, 'unassigned') || ':'
-                           || COALESCE(copy_variant, 'unassigned') AS label,
-                           COUNT(*) AS count
-                    FROM included_recipients
-                    GROUP BY cohort, variant, copy_version, copy_variant
-                    UNION ALL
-                    SELECT 'recipient:excluded' AS label, COUNT(*) AS count
-                    FROM scoped_recipients
-                    WHERE excluded
-                    UNION ALL
-                    SELECT 'queue:' || CASE
-                               WHEN mq.last_error_code = 'experiment_exclusion' THEN 'excluded'
-                               ELSE mq.status
-                           END AS label,
-                           COUNT(*) AS count
-                    FROM message_queue mq
-                    JOIN campaigns c ON c.id = mq.campaign_id
-                    WHERE c.campaign_key = $1
-                    GROUP BY CASE
-                               WHEN mq.last_error_code = 'experiment_exclusion' THEN 'excluded'
-                               ELSE mq.status
-                             END
-                    UNION ALL
-                    SELECT 'outcome:' || cohort || ':' || variant || ':analysis_7d' AS label, COUNT(*) AS count
-                    FROM recipient_outcomes
-                    WHERE analysis_7d
-                    GROUP BY cohort, variant
-                    UNION ALL
-                    SELECT 'outcome_copy:' || cohort || ':' || variant || ':'
-                           || COALESCE(copy_version, 'unassigned') || ':'
-                           || COALESCE(copy_variant, 'unassigned') || ':analysis_7d' AS label,
-                           COUNT(*) AS count
-                    FROM recipient_outcomes
-                    WHERE analysis_7d
-                    GROUP BY cohort, variant, copy_version, copy_variant
-                    UNION ALL
-                    SELECT 'outcome:' || cohort || ':' || variant || ':payment_14d' AS label, COUNT(*) AS count
-                    FROM recipient_outcomes
-                    WHERE payment_14d
-                    GROUP BY cohort, variant
-                    UNION ALL
-                    SELECT 'outcome_copy:' || cohort || ':' || variant || ':'
-                           || COALESCE(copy_version, 'unassigned') || ':'
-                           || COALESCE(copy_variant, 'unassigned') || ':payment_14d' AS label,
-                           COUNT(*) AS count
-                    FROM recipient_outcomes
-                    WHERE payment_14d
-                    GROUP BY cohort, variant, copy_version, copy_variant
-                    UNION ALL
-                    SELECT 'credits:granted' AS label, COALESCE(SUM(cg.credits), 0)::BIGINT AS count
-                    FROM campaigns c
-                    LEFT JOIN campaign_credit_grants cg ON cg.campaign_id = c.id
-                    WHERE c.campaign_key = $1
-                    GROUP BY c.id
-                    UNION ALL
-                    SELECT 'llm:' || cr.cohort || ':' || cr.variant || ':total_tokens' AS label,
-                           COALESCE(SUM(la.total_tokens), 0)::BIGINT AS count
-                    FROM included_recipients cr
-                    LEFT JOIN user_analyses ua ON ua.experiment_campaign_id = cr.campaign_id
-                                                  AND ua.user_id = cr.user_id
-                    LEFT JOIN llm_attempts la ON la.user_analysis_id = ua.id
-                                                AND la.status = 'succeeded'
-                    GROUP BY cr.cohort, cr.variant
-                    UNION ALL
-                    SELECT 'llm:' || cr.cohort || ':' || cr.variant || ':unknown_attempts' AS label,
-                           COUNT(la.attempt_key)::BIGINT AS count
-                    FROM included_recipients cr
-                    LEFT JOIN user_analyses ua ON ua.experiment_campaign_id = cr.campaign_id
-                                                  AND ua.user_id = cr.user_id
-                    LEFT JOIN llm_attempts la ON la.user_analysis_id = ua.id
-                                                AND la.billing_certainty = 'unknown'
-                    GROUP BY cr.cohort, cr.variant
-                    UNION ALL
-                    SELECT 'analysis:' || cr.cohort || ':' || cr.variant || ':cache' AS label,
-                           COUNT(ua.id)::BIGINT AS count
-                    FROM included_recipients cr
-                    LEFT JOIN user_analyses ua ON ua.experiment_campaign_id = cr.campaign_id
-                                                  AND ua.user_id = cr.user_id
-                                                  AND ua.result_source = 'cache'
-                    GROUP BY cr.cohort, cr.variant
-                 ) stats ORDER BY label",
-                &[&campaign_key],
-            )
+            .query(include_str!("campaign/report.sql"), &[&campaign_key])
             .await?;
         Ok(rows
             .into_iter()
@@ -700,63 +576,7 @@ async fn eligible_rows<C: GenericClient + Sync>(
     let cooldown = i32::try_from(config.contact_cooldown_days)?;
     Ok(client
         .query(
-            r#"
-            WITH payment_tracking AS (
-                SELECT applied_at FROM schema_migrations WHERE version = 6
-            )
-            SELECT u.id, u.telegram_user_id, u.language, u.analysis_credits,
-                   CASE
-                     WHEN EXISTS (SELECT 1 FROM payments p WHERE p.user_id = u.id) THEN 'paid'
-                     WHEN u.created_at >= COALESCE((SELECT applied_at FROM payment_tracking), 'infinity') THEN 'free'
-                     ELSE 'legacy_unknown'
-                   END AS cohort
-            FROM users u
-            WHERE u.created_at < NOW() - ($2::INTEGER * INTERVAL '1 day')
-              AND EXISTS (
-                  SELECT 1 FROM user_analyses ua
-                  WHERE ua.user_id = u.id
-                    AND ua.status = 'completed'
-                    AND ua.delivered_at IS NOT NULL
-              )
-              AND COALESCE((
-                  SELECT MAX(ua.delivered_at) FROM user_analyses ua
-                  WHERE ua.user_id = u.id
-                    AND ua.status = 'completed'
-                    AND ua.delivered_at IS NOT NULL
-              ), u.created_at) < NOW() - ($2::INTEGER * INTERVAL '1 day')
-              AND NOT EXISTS (
-                  SELECT 1 FROM user_analyses ua
-                  WHERE ua.user_id = u.id
-                    AND (
-                        ua.status = 'pending'
-                        OR (ua.status = 'completed' AND ua.delivered_at IS NULL)
-                    )
-              )
-              AND u.analysis_credits = 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM payments p
-                  WHERE p.user_id = u.id
-                    AND p.created_at >= NOW() - ($2::INTEGER * INTERVAL '1 day')
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM campaign_suppressions cs
-                  WHERE cs.telegram_user_id = u.telegram_user_id
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM campaign_recipients cr
-                  WHERE cr.campaign_id = $1 AND cr.user_id = u.id
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM campaign_recipients prior
-                  WHERE prior.user_id = u.id
-                    AND prior.enrolled_at >= NOW() - ($3::INTEGER * INTERVAL '1 day')
-              )
-            ORDER BY (
-                SELECT MAX(ua.delivered_at) FROM user_analyses ua
-                WHERE ua.user_id = u.id AND ua.delivered_at IS NOT NULL
-            ), u.id
-            LIMIT $4
-            "#,
+            include_str!("campaign/eligible.sql"),
             &[&campaign_id, &inactivity, &cooldown, &limit],
         )
         .await?)
@@ -783,14 +603,14 @@ fn configuration_matches_except_copy(
     Ok(stored_config == *requested)
 }
 
-fn stable_bucket(campaign_key: &str, cohort: Cohort, user_id: i32, version: &str) -> u16 {
+// This byte layout is persisted in campaign_recipients. Keep the NUL delimiters
+// and big-endian ID stable when changing the preview or enrollment code.
+fn bucket(parts: &[&str], user_id: i32) -> u16 {
     let mut hasher = Sha256::new();
-    hasher.update(version.as_bytes());
-    hasher.update([0]);
-    hasher.update(campaign_key.as_bytes());
-    hasher.update([0]);
-    hasher.update(cohort.as_str().as_bytes());
-    hasher.update([0]);
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
     hasher.update(user_id.to_be_bytes());
     let digest = hasher.finalize();
     let prefix = u64::from_be_bytes(
@@ -806,11 +626,13 @@ fn assignment(
     candidate: &Candidate,
     config: &CampaignConfig,
 ) -> (Variant, i32, u16) {
-    let bucket = stable_bucket(
-        campaign_key,
-        candidate.cohort,
+    let bucket = bucket(
+        &[
+            &config.assignment_version,
+            campaign_key,
+            candidate.cohort.as_str(),
+        ],
         candidate.user_id,
-        &config.assignment_version,
     );
     if bucket < config.holdout_bps {
         (Variant::Holdout, 0, bucket)
@@ -830,24 +652,19 @@ fn copy_assignment(
     campaign_key: &str,
     candidate: &Candidate,
     treatment: Variant,
-) -> (CopyVariant, u16) {
-    let mut hasher = Sha256::new();
-    hasher.update(b"copy-arm-v1");
-    hasher.update([0]);
-    hasher.update(campaign_key.as_bytes());
-    hasher.update([0]);
-    hasher.update(candidate.cohort.as_str().as_bytes());
-    hasher.update([0]);
-    hasher.update(treatment.as_str().as_bytes());
-    hasher.update([0]);
-    hasher.update(candidate.user_id.to_be_bytes());
-    let digest = hasher.finalize();
-    let prefix = u64::from_be_bytes(
-        digest[..8]
-            .try_into()
-            .expect("SHA-256 prefix is eight bytes"),
+) -> Option<(CopyVariant, u16)> {
+    if treatment == Variant::Holdout {
+        return None;
+    }
+    let bucket = bucket(
+        &[
+            "copy-arm-v1",
+            campaign_key,
+            candidate.cohort.as_str(),
+            treatment.as_str(),
+        ],
+        candidate.user_id,
     );
-    let bucket = (prefix % 10_000) as u16;
     let copy = if bucket < 3_334 {
         CopyVariant::A
     } else if bucket < 6_667 {
@@ -855,69 +672,7 @@ fn copy_assignment(
     } else {
         CopyVariant::C
     };
-    (copy, bucket)
-}
-
-fn render_credit_addendum(language: &str, granted: i32) -> String {
-    if language == "ru" {
-        let last_two = granted.rem_euclid(100);
-        let analyses = if (11..=14).contains(&last_two) {
-            "бесплатных анализов"
-        } else {
-            match granted.rem_euclid(10) {
-                1 => "бесплатный анализ",
-                2..=4 => "бесплатных анализа",
-                _ => "бесплатных анализов",
-            }
-        };
-        format!("🎁 А ещё мы добавили вам <b>{granted} {analyses}</b>.")
-    } else {
-        let analyses = if granted == 1 {
-            "free analysis"
-        } else {
-            "free analyses"
-        };
-        format!("🎁 As a bonus, we added <b>{granted} {analyses}</b> to your balance.")
-    }
-}
-
-fn render_message(language: &str, granted: i32, copy_variant: CopyVariant) -> String {
-    let russian = language == "ru";
-    let (opening, cta) = match (russian, copy_variant) {
-        (false, CopyVariant::A) => (
-            "⚡ <b>Channel analysis now runs on Google’s newest Gemini model</b>\n\nIt understands more context, catches subtler patterns, and produces a deeper, sharper report.",
-            "Send a link to your own channel, a blogger, or any public figure.",
-        ),
-        (false, CopyVariant::B) => (
-            "👀 <b>What does a Telegram channel reveal between the lines?</b>\n\nGoogle’s newest Gemini model analyzes posts together, connects details across time, and notices patterns that are easy to miss.",
-            "Send any public channel link and see what it finds.",
-        ),
-        (false, CopyVariant::C) => (
-            "🔎 <b>Send a channel. We’ll read between the lines.</b>\n\nChannel analysis just got a major upgrade with Google’s newest Gemini model: more context, better connections, deeper conclusions.",
-            "Try it on your own channel—or someone you’re curious about.",
-        ),
-        (true, CopyVariant::A) => (
-            "⚡ <b>Теперь каналы анализирует новейшая модель Gemini от Google</b>\n\nОна учитывает больше контекста, замечает тонкие закономерности и делает разбор глубже и точнее.",
-            "Отправьте ссылку на свой канал, канал блогера или другого публичного автора.",
-        ),
-        (true, CopyVariant::B) => (
-            "👀 <b>Что Telegram-канал рассказывает между строк?</b>\n\nНовейшая модель Gemini от Google анализирует посты в контексте, связывает детали и замечает закономерности, которые легко упустить.",
-            "Отправьте ссылку на любой публичный канал и посмотрите, что она найдёт.",
-        ),
-        (true, CopyVariant::C) => (
-            "🔎 <b>Пришлите канал — мы прочитаем между строк</b>\n\nМы перевели анализ на новейшую модель Gemini от Google: больше контекста, точнее связи, глубже выводы.",
-            "Проверьте свой канал или кого-то, кто вам интересен.",
-        ),
-    };
-
-    if granted > 0 {
-        format!(
-            "{opening}\n\n{}\n\n{cta}",
-            render_credit_addendum(language, granted)
-        )
-    } else {
-        format!("{opening}\n\n{cta}")
-    }
+    Some((copy, bucket))
 }
 
 #[cfg(test)]
@@ -941,19 +696,11 @@ mod tests {
         };
         assert_eq!(
             assignment("launch", &paid, &config),
-            (
-                Variant::MessageCredit,
-                1,
-                stable_bucket("launch", Cohort::Paid, 42, "campaign-arm-v1")
-            )
+            (Variant::MessageCredit, 1, 1360)
         );
         assert_eq!(
             assignment("launch", &paid, &config),
-            (
-                Variant::MessageCredit,
-                1,
-                stable_bucket("launch", Cohort::Paid, 42, "campaign-arm-v1")
-            )
+            (Variant::MessageCredit, 1, 1360)
         );
 
         let free = Candidate {
@@ -1025,6 +772,29 @@ mod tests {
     }
 
     #[test]
+    fn copy_buckets_match_existing_campaigns() {
+        let candidate = Candidate {
+            user_id: 42,
+            telegram_user_id: 42,
+            language: None,
+            credits: 0,
+            cohort: Cohort::Paid,
+        };
+        assert_eq!(
+            copy_assignment("launch", &candidate, Variant::MessageCredit),
+            Some((CopyVariant::C, 6936))
+        );
+        assert_eq!(
+            copy_assignment("launch", &candidate, Variant::Message),
+            Some((CopyVariant::C, 7944))
+        );
+        assert_eq!(
+            copy_assignment("launch", &candidate, Variant::Holdout),
+            None
+        );
+    }
+
+    #[test]
     fn copy_assignment_is_stable_and_spans_all_variants() {
         let mut seen = [false; 3];
         for user_id in 1..1_000 {
@@ -1038,7 +808,7 @@ mod tests {
             let first = copy_assignment("launch", &candidate, Variant::MessageCredit);
             let second = copy_assignment("launch", &candidate, Variant::MessageCredit);
             assert_eq!(first, second);
-            match first.0 {
+            match first.unwrap().0 {
                 CopyVariant::A => seen[0] = true,
                 CopyVariant::B => seen[1] = true,
                 CopyVariant::C => seen[2] = true,

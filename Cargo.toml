@@ -4,18 +4,6 @@ version = "0.1.0"
 edition = "2021"
 default-run = "tg-main"
 
-[[bin]]
-name = "authorize"
-path = "src/bin/authorize.rs"
-
-[[bin]]
-name = "bulk_messenger"
-path = "src/bin/bulk_messenger.rs"
-
-[[bin]]
-name = "custom_prompt"
-path = "src/bin/custom_prompt.rs"
-
 [[test]]
 name = "integration"
 path = "tests/integration/mod.rs"
@@ -39,7 +27,6 @@ grammers-session = "0.7"
 regex = "1.0"
 clap = { version = "4.0", features = ["derive"] }
 teloxide = { version = "0.14", features = ["macros"] }
-tokio-stream = "0.1"
 fastrand = "2.0"
 tokio-postgres = { version = "0.7", features = [
     "with-chrono-0_4",
@@ -56,13 +43,9 @@ rustls = { version = "0.23", default-features = false, features = [
 webpki-roots = "0.26"
 html-escape = "0.2.13"
 comrak = "0.39.1"
-bincode = "1.3"
 rand = "0.8"
 scraper = "0.18"
-cookie_store = "0.21"
-url = "2.4"
-base64 = "0.22"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
 lru = "0.12"
 rig-core = { version = "=0.41.0", default-features = false, features = ["rustls"] }
 sha2 = "0.10"
@@ -70,6 +53,9 @@ fontdue = "0.9"
 tiktoken-rs = "0.9"
 
 tempfile = "3.0"
+
+[dev-dependencies]
+url = "2.4"
 
 # Remove the Rust future-incompatibility in proc-macro-error2 2.0.1 until
 # https://github.com/GnomedDev/proc-macro-error-2/pull/14 is released.

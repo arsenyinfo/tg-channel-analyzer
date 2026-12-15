@@ -7,6 +7,7 @@ pub mod campaign_schedule;
 pub mod handlers;
 pub mod llm;
 pub mod localization;
+mod message_queue;
 pub mod migrations;
 pub mod prompts;
 pub mod rate_limiters;

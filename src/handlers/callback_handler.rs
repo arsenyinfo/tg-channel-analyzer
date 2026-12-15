@@ -1,4 +1,4 @@
-use log::{error, info};
+use log::error;
 use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, MaybeInaccessibleMessage,
@@ -239,97 +239,33 @@ impl CallbackHandler {
                 error!("Failed to remove used analysis keyboard: {}", e);
             }
 
-            // start analysis in background
-            Self::start_analysis_in_background(
-                ctx.clone(),
-                Self::get_chat_id(message),
-                channel_name.to_string(),
-                analysis_type.to_string(),
-                user,
-                analysis_id,
-                lang,
-            )
-            .await;
+            let chat = Self::get_chat_id(message);
+            let job = crate::user_manager::PendingAnalysis {
+                id: analysis_id,
+                user_id: user.id,
+                telegram_user_id: chat.0,
+                channel_name: channel_name.to_owned(),
+                analysis_type: analysis_type.to_owned(),
+                language: query.from.language_code.clone(),
+            };
+            tokio::spawn(async move {
+                if let Err(e) = ctx.run_analysis(job).await {
+                    error!("Analysis {analysis_id} failed: {e}");
+                    // Other errors already have a specific message in the analysis path.
+                    if let Some(err) = e.downcast_ref::<UserManagerError>() {
+                        let text = match err {
+                            UserManagerError::InsufficientCredits(_) => {
+                                lang.error_insufficient_credits()
+                            }
+                            _ => lang.error_system(),
+                        };
+                        let _ = ctx.bot.send_message(chat, text).await;
+                    }
+                }
+            });
         } else {
             ctx.bot.answer_callback_query(&query.id).await?;
         }
-
         Ok(())
-    }
-
-    async fn start_analysis_in_background(
-        ctx: BotContext,
-        user_chat_id: ChatId,
-        channel_name: String,
-        analysis_type: String,
-        user: crate::user_manager::User,
-        analysis_id: i32,
-        lang: Lang,
-    ) {
-        use crate::bot::TelegramBot;
-
-        let bot_clone = ctx.bot.clone();
-        let analysis_engine_clone = ctx.analysis_engine.clone();
-        let user_manager_clone = ctx.user_manager.clone();
-        let user_manager_error_clone = ctx.user_manager.clone();
-        let channel_locks_clone = ctx.channel_locks.clone();
-
-        tokio::spawn(async move {
-            if let Err(e) = TelegramBot::perform_single_analysis(
-                bot_clone.clone(),
-                user_chat_id,
-                channel_name.clone(),
-                analysis_type.clone(),
-                analysis_engine_clone,
-                user_manager_clone,
-                user.id,
-                analysis_id,
-                channel_locks_clone,
-                lang,
-            )
-            .await
-            {
-                // mark analysis as failed
-                if let Err(mark_err) = user_manager_error_clone
-                    .mark_analysis_failed(analysis_id)
-                    .await
-                {
-                    error!(
-                        "Failed to mark analysis {} as failed: {}",
-                        analysis_id, mark_err
-                    );
-                }
-
-                if let Some(user_error) = e.downcast_ref::<crate::user_manager::UserManagerError>()
-                {
-                    match user_error {
-                        crate::user_manager::UserManagerError::InsufficientCredits(user_id) => {
-                            info!("Analysis failed: User {} has insufficient credits", user_id);
-                            let _ = bot_clone
-                                .send_message(user_chat_id, lang.error_insufficient_credits())
-                                .await;
-                        }
-                        _ => {
-                            error!(
-                                "Analysis failed for channel {} (type: {}): {}",
-                                channel_name, analysis_type, e
-                            );
-                            error!("User manager error during analysis: {}", user_error);
-                            let _ = bot_clone
-                                .send_message(user_chat_id, lang.error_system())
-                                .await;
-                        }
-                    }
-                } else {
-                    // log the full error details
-                    error!(
-                        "Analysis failed for channel {} (type: {}): {}",
-                        channel_name, analysis_type, e
-                    );
-                    error!("Non-user error during analysis: {}", e);
-                    // don't send generic error - it's already handled in perform_single_analysis
-                }
-            }
-        });
     }
 }

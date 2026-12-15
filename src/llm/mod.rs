@@ -1,21 +1,15 @@
 pub mod analysis_query;
 
-use base64::{engine::general_purpose, Engine as _};
-use image::{GenericImageView, ImageFormat};
 use log::{error, info, warn};
 use regex::Regex;
-use reqwest::Client;
 use rig_core::client::CompletionClient;
 use rig_core::completion::{AssistantContent, CompletionError, CompletionModel};
 use rig_core::providers::{gemini, openai};
 use serde_json::json;
-use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
-
-use crate::analysis::MessageDict;
 
 // rate limiter for Gemini API calls
 pub struct GeminiRateLimiter {
@@ -517,6 +511,12 @@ fn completion_error_class(error: &CompletionError) -> &'static str {
     }
 }
 
+pub fn calculate_delay(attempt: u32) -> Duration {
+    let base_delay = BASE_DELAY_MS * (1 << attempt); // exponential backoff: 1s, 2s, 4s
+    let jitter = fastrand::u64(0..=base_delay / 4); // add up to 25% jitter
+    Duration::from_millis(base_delay + jitter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{extract_tag, usage_columns};
@@ -556,285 +556,4 @@ mod tests {
             (Some(100), Some(40), Some(20), Some(30), Some(5), Some(150))
         );
     }
-}
-
-pub fn calculate_delay(attempt: u32) -> Duration {
-    let base_delay = BASE_DELAY_MS * (1 << attempt); // exponential backoff: 1s, 2s, 4s
-    let jitter = fastrand::u64(0..=base_delay / 4); // add up to 25% jitter
-    Duration::from_millis(base_delay + jitter)
-}
-
-// image description functionality with rate limiting (2 req/sec)
-#[allow(dead_code)]
-pub struct ImageDescriptionRateLimiter {
-    last_call: Arc<Mutex<Option<Instant>>>,
-    min_interval: Duration,
-}
-
-impl ImageDescriptionRateLimiter {
-    #[allow(dead_code)]
-    pub fn new(requests_per_second: f64) -> Self {
-        let min_interval = Duration::from_millis((1000.0 / requests_per_second) as u64);
-        Self {
-            last_call: Arc::new(Mutex::new(None)),
-            min_interval,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub async fn wait_for_next_request(&self) {
-        let mut last = self.last_call.lock().await;
-        if let Some(last_instant) = *last {
-            let elapsed = last_instant.elapsed();
-            if elapsed < self.min_interval {
-                let wait_time = self.min_interval - elapsed;
-                info!(
-                    "Image description rate limiter: waiting for {:?}",
-                    wait_time
-                );
-                sleep(wait_time).await;
-            }
-        }
-        *last = Some(Instant::now());
-    }
-}
-
-// global rate limiter for image description API (2 requests per second)
-#[allow(dead_code)]
-static IMAGE_RATE_LIMITER: OnceLock<ImageDescriptionRateLimiter> = OnceLock::new();
-
-#[allow(dead_code)]
-pub fn get_image_rate_limiter() -> &'static ImageDescriptionRateLimiter {
-    IMAGE_RATE_LIMITER.get_or_init(|| ImageDescriptionRateLimiter::new(2.0))
-}
-
-// error types for image processing
-#[allow(dead_code)]
-#[derive(Debug)]
-pub enum ImageProcessingError {
-    Download(String),
-    Resize(String),
-    Encode(String),
-    ApiCall(String),
-}
-
-impl std::fmt::Display for ImageProcessingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ImageProcessingError::Download(msg) => write!(f, "Image download error: {}", msg),
-            ImageProcessingError::Resize(msg) => write!(f, "Image resize error: {}", msg),
-            ImageProcessingError::Encode(msg) => write!(f, "Image encode error: {}", msg),
-            ImageProcessingError::ApiCall(msg) => write!(f, "API call error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for ImageProcessingError {}
-
-// resize image to max 512x512 while maintaining aspect ratio
-#[allow(dead_code)]
-async fn resize_image_data(image_data: &[u8]) -> Result<Vec<u8>, ImageProcessingError> {
-    let img = image::load_from_memory(image_data)
-        .map_err(|e| ImageProcessingError::Resize(format!("Failed to load image: {}", e)))?;
-
-    let (width, height) = img.dimensions();
-
-    // check if resizing is needed
-    if width <= 512 && height <= 512 {
-        return Ok(image_data.to_vec());
-    }
-
-    // calculate new dimensions maintaining aspect ratio
-    let (new_width, new_height) = if width > height {
-        let scale = 512.0 / width as f32;
-        (512, (height as f32 * scale) as u32)
-    } else {
-        let scale = 512.0 / height as f32;
-        ((width as f32 * scale) as u32, 512)
-    };
-
-    info!(
-        "Resizing image from {}x{} to {}x{}",
-        width, height, new_width, new_height
-    );
-
-    let resized = img.resize(new_width, new_height, image::imageops::FilterType::Lanczos3);
-
-    let mut output = Vec::new();
-    let mut cursor = Cursor::new(&mut output);
-
-    resized
-        .write_to(&mut cursor, ImageFormat::Jpeg)
-        .map_err(|e| {
-            ImageProcessingError::Resize(format!("Failed to encode resized image: {}", e))
-        })?;
-
-    Ok(output)
-}
-
-// download image from URL with error handling
-#[allow(dead_code)]
-async fn download_image(client: &Client, url: &str) -> Result<Vec<u8>, ImageProcessingError> {
-    info!("Downloading image from: {}", url);
-
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| ImageProcessingError::Download(format!("Failed to fetch image: {}", e)))?;
-
-    if !response.status().is_success() {
-        return Err(ImageProcessingError::Download(format!(
-            "HTTP error {}: {}",
-            response.status(),
-            response
-                .status()
-                .canonical_reason()
-                .unwrap_or("Unknown error")
-        )));
-    }
-
-    let bytes = response.bytes().await.map_err(|e| {
-        ImageProcessingError::Download(format!("Failed to read image bytes: {}", e))
-    })?;
-
-    Ok(bytes.to_vec())
-}
-
-// send image to Gemini for description
-#[allow(dead_code)]
-async fn describe_single_image(
-    client: &Client,
-    image_url: &str,
-) -> Result<String, ImageProcessingError> {
-    // apply rate limiting
-    get_image_rate_limiter().wait_for_next_request().await;
-
-    // download and resize image
-    let image_data = download_image(client, image_url).await?;
-    let resized_data = resize_image_data(&image_data).await?;
-
-    // encode to base64
-    let base64_image = general_purpose::STANDARD.encode(&resized_data);
-
-    // prepare request payload for Gemini API
-    let payload = json!({
-        "contents": [{
-            "parts": [
-                {
-                    "text": "Describe this image briefly in 1-2 sentences. Focus on the main content, objects, people, or activities visible."
-                },
-                {
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": base64_image
-                    }
-                }
-            ]
-        }],
-        "generationConfig": {
-            "temperature": 0.4,
-            "maxOutputTokens": 100
-        }
-    });
-
-    // get API key from environment
-    let api_key = std::env::var("GEMINI_API_KEY")
-        .map_err(|_| ImageProcessingError::ApiCall("GEMINI_API_KEY not set".to_string()))?;
-
-    // make API call to Gemini
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        GEMINI_FLASH_LITE_MODEL, api_key
-    );
-
-    let response = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| ImageProcessingError::ApiCall(format!("API request failed: {}", e)))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let error_text = response.text().await.unwrap_or_default();
-        crate::utils::alert::provider_error("Gemini", Some(status.as_u16()), &error_text);
-        return Err(ImageProcessingError::ApiCall(format!(
-            "API error {}: {}",
-            status, error_text
-        )));
-    }
-
-    let response_json: serde_json::Value = response.json().await.map_err(|e| {
-        ImageProcessingError::ApiCall(format!("Failed to parse JSON response: {}", e))
-    })?;
-
-    // extract description from response
-    let description = response_json
-        .get("candidates")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(|p| p.get(0))
-        .and_then(|p| p.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("No description available")
-        .trim()
-        .to_string();
-
-    info!("Generated description for image: {}", description);
-    Ok(description)
-}
-
-// describe images in a MessageDict with comprehensive error handling
-#[allow(dead_code)]
-pub async fn describe_images_with_gemini(
-    message: &MessageDict,
-) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let Some(image_urls) = &message.images else {
-        return Ok(vec![]);
-    };
-
-    if image_urls.is_empty() {
-        return Ok(vec![]);
-    }
-
-    info!("Describing {} images from message", image_urls.len());
-
-    let client = Client::new();
-    let mut descriptions = Vec::new();
-    let mut errors = Vec::new();
-
-    for (i, url) in image_urls.iter().enumerate() {
-        match describe_single_image(&client, url).await {
-            Ok(description) => {
-                descriptions.push(description);
-                info!(
-                    "Successfully described image {} of {}",
-                    i + 1,
-                    image_urls.len()
-                );
-            }
-            Err(e) => {
-                let error_msg = format!("Failed to describe image {}: {}", i + 1, e);
-                error!("{}", error_msg);
-                errors.push(error_msg);
-                descriptions.push(format!("Error describing image: {}", e));
-            }
-        }
-    }
-
-    // log summary
-    if !errors.is_empty() {
-        warn!(
-            "Image description completed with {} successes and {} errors",
-            descriptions.len() - errors.len(),
-            errors.len()
-        );
-    } else {
-        info!("Successfully described all {} images", descriptions.len());
-    }
-
-    Ok(descriptions)
 }

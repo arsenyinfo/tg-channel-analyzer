@@ -61,7 +61,6 @@ struct TelegramApi {
 impl AnalysisEngine {
     // Used by auxiliary binaries through the library crate; the main binary includes this
     // module separately and uses new_with_sessions after startup validation.
-    #[allow(dead_code)]
     pub fn new(pool: Arc<Pool>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let session_files = SessionManager::discover_sessions()?;
         Self::new_with_sessions(pool, session_files)
@@ -107,7 +106,6 @@ impl AnalysisEngine {
     }
 
     // Called by the custom_prompt binary through the library.
-    #[allow(dead_code)]
     pub async fn validate_channel(
         &self,
         channel: &str,
